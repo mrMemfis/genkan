@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# genkan:summary=Import registered Keenetic router devices into the devices table as unassigned rows; idempotent re-sync keyed by MAC.
+#
+# The router is the household's own register of "which devices exist": every
+# phone, laptop and console a parent registered on the Keenetic shows up in
+# `show ip hotspot list`. This command pulls that list into the genkan
+# `devices` table so the parent can see and bind them in the dashboard.
+#
+#   * Each device lands as an UNASSIGNED row (child_id NULL). Binding a
+#     device to a child is a parent's act and stays manual, in the
+#     dashboard, exactly as it is for devices discovered by
+#     genkan-devicescan.
+#   * Re-sync is keyed by MAC and idempotent by construction: a new MAC
+#     inserts a row, a known MAC updates label (the router-side name) and
+#     reserved_ip, and nothing ever touches child_id or first_seen. Running
+#     the command twice in a row yields the same table it started with plus
+#     nothing, which is what tickets/04-keenetic-import.md asks the test to
+#     prove.
+#   * A device the parent forgot stays forgotten: genkan forget writes a
+#     forgotten_devices tombstone that outlives every lease and every
+#     router registration, and the router's list alone is no more proof of
+#     a real return than a stale lease was. Same rule as genkan-devicescan.
+#
+# Configuration is environment, like genkan-devicescan and the keenetic
+# client library:
+#   KEENETIC_URL=http://192.168.1.1 KEENETIC_USER=admin KEENETIC_PASSWORD=... \
+#     genkan-keenetic-import
+#   PG_CONTAINER / GENKAN_DB / GENKAN_DB_ROLE override the database target.
+set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/genkan-keenetic-lib.sh"
+
+# Connects as kids_agent, a role with no superuser, no DDL and no
+# COPY ... TO PROGRAM. See config/db/grants.sql for what it may touch and
+# why; the devices SELECT/INSERT/UPDATE grant this needs is already there,
+# shared with devicescan, because both do the same job from a different source.
+PG_CONTAINER="${PG_CONTAINER:-postgres}"
+DB_NAME="${GENKAN_DB:-kids_network}"
+DB_ROLE="${GENKAN_DB_ROLE:-kids_agent}"
+DB=(docker exec -i "$PG_CONTAINER" psql -U "$DB_ROLE" -d "$DB_NAME")
+
+TSV=$(keenetic_devices) \
+  || { echo "genkan-keenetic-import: cannot read device list from ${KEENETIC_URL:-KEENETIC_URL-unset}" >&2; exit 1; }
+[ -z "$TSV" ] && { echo "genkan-keenetic-import: router reports no registered devices; nothing to do"; exit 0; }
+
+# A device name is set by whoever registered the device, so treat it as
+# untrusted text: drop CR/LF (they would break the TSV line shape) and a tab
+# becomes a space, and only pass through rows whose MAC and IP are actually a
+# MAC and an IPv4 address. One malformed row is skipped, not fatal: it must
+# not take the whole household's import down with it.
+TSV=$(printf '%s\n' "$TSV" | awk -F'\t' 'BEGIN{OFS="\t"}
+  { name=$1; gsub(/[\r\n]/, "", name); gsub(/\t/, " ", name)
+    mac=tolower($2); ip=$3
+    if (mac ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/ && ip ~ /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/)
+      print name, mac, ip }')
+
+# ON_ERROR_STOP plus the explicit exit check: a write that failed must fail
+# the unit and the timer that called it, not print a cheerful count over a
+# table that did not change.
+summary=$(printf '%s\n' "$TSV" | "${DB[@]}" -v ON_ERROR_STOP=1 -tA -qc "
+CREATE TEMP TABLE _keenetic(label text, mac text, ip inet);
+COPY _keenetic FROM STDIN WITH (FORMAT text);
+-- Same promise as genkan-devicescan: the router's register does not
+-- out-vote a parent who deliberately forgot a device.
+DELETE FROM _keenetic WHERE mac IN (SELECT mac::text FROM forgotten_devices);
+WITH ups AS (
+  -- MAC is the devices table UNIQUE key, so ON CONFLICT (mac) is the whole
+  -- sync: INSERT covers the new device, DO UPDATE covers the renamed one or
+  -- the one that moved address. child_id is deliberately NOT in the UPDATE
+  -- list: a re-sync refreshes what the device IS, never who owns it.
+  INSERT INTO devices (label, mac, reserved_ip, last_seen)
+  SELECT NULLIF(label, ''), mac::macaddr, ip, now() FROM _keenetic
+  ON CONFLICT (mac) DO UPDATE SET
+    label       = EXCLUDED.label,
+    reserved_ip = EXCLUDED.reserved_ip,
+    last_seen   = now()
+  -- xmax = 0 distinguishes the INSERT branch from the UPDATE branch in an
+  -- ON CONFLICT RETURNING; it is the documented way to count added vs
+  -- refreshed rows in one pass.
+  RETURNING xmax = 0 AS inserted
+)
+SELECT 'imported total=' || count(*) || ' added=' || count(*) FILTER (WHERE inserted)
+    || ' refreshed=' || count(*) FILTER (WHERE NOT inserted) FROM ups;
+") || { echo "genkan-keenetic-import: database write failed" >&2; exit 1; }
+
+echo "genkan-keenetic-import: ${summary#*imported } (source ${KEENETIC_URL})"

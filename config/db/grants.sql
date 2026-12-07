@@ -112,7 +112,7 @@ GRANT EXECUTE ON FUNCTION ips_in_scope(text)    TO kids_agent;
 -- children, devices, dns_log, time_ledger or time_events, so a bad argument
 -- cannot erase a child, a device or the history of either.
 GRANT SELECT, INSERT, UPDATE         ON children      TO kids_agent;  -- person add, guest leave/back
-GRANT SELECT, INSERT, UPDATE         ON devices       TO kids_agent;  -- assign, infra, confirm, devicescan, classify
+GRANT SELECT, INSERT, UPDATE         ON devices       TO kids_agent;  -- assign, infra, confirm, devicescan, classify, keenetic-import
 GRANT SELECT, INSERT, UPDATE         ON dhcp_leases   TO kids_agent;  -- genkan-devicescan
 GRANT SELECT, INSERT                 ON dns_log       TO kids_agent;  -- genkan-dnslog
 GRANT SELECT, INSERT, UPDATE         ON alerts        TO kids_agent;  -- genkan-alerts, -dnslog, -iot-policy

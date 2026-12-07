@@ -46,6 +46,16 @@ DEVICES = [
      "internet": "allow"},
 ]
 
+# Optional device-list override for dev and tests: KEENETIC_MOCK_DEVICES points
+# at a JSON file shaped exactly like DEVICES above. Real NDMS has no such
+# thing, obviously; it exists so a test can play "the parent renamed a device
+# on the router" or "a new device registered" by restarting the mock with a
+# different file, without forking the canned data (used by
+# test/keenetic-import-test.sh).
+if os.environ.get("KEENETIC_MOCK_DEVICES"):
+    with open(os.environ["KEENETIC_MOCK_DEVICES"], encoding="utf-8") as _f:
+        DEVICES = json.load(_f)
+
 # Per-client counters in bytes; bumped a little on every read so tests can
 # see both "device moved traffic" and "device is idle" without waiting.
 TRAFFIC = {d["mac"]: {"rxbytes": 1024, "txbytes": 512} for d in DEVICES}
