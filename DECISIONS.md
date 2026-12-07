@@ -4215,3 +4215,30 @@ YAMNet scores, so no new model, container or connection to the camera.
   role kids_bark: renaming them would touch every box for no gain.
   barkwatch-test 32 (12 new, including a siren through a stand-in camera and
   the hub raising one urgent alarm and the barking dog raising neither).
+
+### One enforcement seam, two enforcement points (2026-12-07)
+
+Every control that cuts a device now funnels through bin/genkan-enforce,
+which speaks to exactly one of two backends, chosen by GENKAN_ENFORCER:
+'nft' (the default; the gateway kids table, exactly the calls bin/genkan
+has always made) or 'keenetic' (an NDMS router through the RCI client,
+bin/genkan-keenetic-lib.sh). The default is nft and the shipped system
+does not set the variable at all.
+
+- **The device is a MAC address.** It is the only key both backends share;
+  the nft path resolves it to current and reserved IPs through the
+  database, the Keenetic path takes it verbatim.
+- **The seam enforces only.** It writes no category_state, device_state or
+  block_events; desired state and the audit trail stay with the caller, and
+  on the nft path the gateway reconciler remains the source of truth.
+- **The slow lane is nft-only.** It is an nftables concept end to end
+  (slow_all, the throttle chain, schema-slow.sql) and there is no NDMS RCI
+  call for per-client shaping behind this seam, so in keenetic mode slow
+  and full log a warning and change nothing. Keenetic per-client rate
+  limiting (NDMS shaper) is a future option.
+- **Block never fakes success.** A MAC with no known addresses, or
+  addresses the firewall refused, returns non-zero with a warning, the
+  same rule genkan internet() has always followed.
+
+test/enforcer-test.sh: 24 checks; the keenetic half round-trips against
+the mock router, the nft half drives a file-backed stand-in gateway.

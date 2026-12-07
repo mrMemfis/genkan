@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# genkan:summary=Enforcer seam: one block/unblock/is_blocked interface over either the nftables path or a Keenetic router, chosen by GENKAN_ENFORCER.
+# The enforcer seam (ticket 03).
+#
+# Every control that cuts a device funnels through here so the box can be
+# wired to either of two enforcement points:
+#
+#   GENKAN_ENFORCER=nft      the Genkan gateway and its nftables kids table
+#                            (the default, and the only mode the shipped
+#                            system uses today)
+#   GENKAN_ENFORCER=keenetic a Keenetic router speaking NDMS RCI, through
+#                            bin/genkan-keenetic-lib.sh (ticket 02)
+#
+# The device argument is a MAC address on purpose: it is the only key both
+# backends share. The nftables path matches on addresses, so the MAC is
+# resolved to the device's current and reserved IPs through the database, the
+# same source genkan itself reads; the Keenetic path takes the MAC verbatim.
+#
+# This script is the enforcement point ONLY. It does not write category_state,
+# device_state or block_events; desired-state bookkeeping and the audit trail
+# belong to the caller (bin/genkan today, the ticket-05 flow next). On the nft
+# path the gateway reconciler stays the source of truth, exactly as before.
+set -euo pipefail
+
+ENFORCER="${GENKAN_ENFORCER:-nft}"
+case "$ENFORCER" in nft|keenetic) ;; *)
+  echo "genkan-enforce: GENKAN_ENFORCER must be nft or keenetic, got '$ENFORCER'" >&2; exit 2;; esac
+
+# --- shared gates -----------------------------------------------------------
+# Same MAC shape gate as the Keenetic lib, so a malformed MAC fails HERE with
+# a clear message instead of as a router-side 400 or a SQL typo. The MAC is
+# the only value that reaches both psql and the router, so it gets the only
+# gate the seam needs.
+ck_mac(){ [[ "$1" =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]] \
+  || { echo "genkan-enforce: not a MAC address: $1" >&2; exit 2; }; }
+
+# --- nft backend ------------------------------------------------------------
+# Mirrors bin/genkan exactly: the table and set names, the docker-exec into
+# the gateway namespace, and the NFT_DIRECT/NFT escape hatch. genkan is not
+# sourceable (it dispatches on its arguments at the bottom), so the two nft
+# calls are repeated here rather than moved; that small duplication is
+# deliberate and is what keeps this seam thin.
+TABLE="inet kids"; SET="kids_block"; SLOWSET="slow_all"
+GW="${GW_CONTAINER:-genkan-gw}"
+nftx(){ if [ "${NFT_DIRECT:-0}" = 1 ]; then "${NFT:-/usr/sbin/nft}" "$@"; else docker exec "$GW" nft "$@"; fi; }
+PG_CONTAINER="${PG_CONTAINER:-postgres}"
+DB_NAME="${GENKAN_DB:-kids_network}"
+DB_ROLE="${GENKAN_DB_ROLE:-kids_agent}"
+psqll(){ docker exec -i "$PG_CONTAINER" psql -U "$DB_ROLE" -d "$DB_NAME" -tAc "$1" </dev/null; }
+
+# Current lease plus the reserved address, so a block lands on the IP the
+# device holds now and the one it will come back with. A MAC with no known
+# addresses is not an error on unblock (absent means already on, exactly like
+# genkan internet()); block reports the count it could not add rather than
+# claiming success it did not achieve.
+mac_ips(){ psqll "SELECT ip::text FROM dhcp_leases WHERE mac='$1' AND (ends IS NULL OR ends > now())
+          UNION SELECT reserved_ip::text FROM devices WHERE mac='$1' AND reserved_ip IS NOT NULL"; }
+
+nft_block(){ local ip n=0 err=0
+  for ip in $(mac_ips "$1"); do
+    n=$((n+1))
+    nftx add element $TABLE $SET "{ $ip }" 2>/dev/null || err=$((err+1))
+  done
+  [ "$n" -gt 0 ] || { echo "genkan-enforce: no addresses known for $1; nothing was blocked" >&2; return 1; }
+  [ "$err" = 0 ] || { echo "genkan-enforce: $err of $n addresses could not be blocked (need root?); the firewall does not match the request" >&2; return 1; }; }
+
+nft_unblock(){ local ip
+  for ip in $(mac_ips "$1"); do
+    nftx delete element $TABLE $SET "{ $ip }" 2>/dev/null || true
+  done; }
+
+nft_is_blocked(){ local ip listed
+  listed=$(nftx list set $TABLE $SET 2>/dev/null) \
+    || { echo "genkan-enforce: firewall not loaded; is_blocked cannot be answered" >&2; return 2; }
+  for ip in $(mac_ips "$1"); do
+    grep -qF -- "$ip" <<<"$listed" && return 0
+  done
+  return 1; }
+
+# The slow lane is an nftables concept end to end (the slow_all set, the
+# throttle chain, config/db/schema-slow.sql). There is no NDMS RCI call for
+# per-client shaping behind this seam, so in keenetic mode slow/full are a
+# documented no-op: they log a warning and change nothing. Keenetic per-client
+# rate limiting (NDMS shaper) is a future option, noted in tickets/03.
+nft_slow(){ local ip
+  for ip in $(mac_ips "$1"); do
+    nftx add element $TABLE $SLOWSET "{ $ip }" 2>/dev/null || true
+  done; }
+
+nft_full(){ local ip
+  for ip in $(mac_ips "$1"); do
+    nftx delete element $TABLE $SLOWSET "{ $ip }" 2>/dev/null || true
+  done; }
+
+# --- keenetic backend -------------------------------------------------------
+# The lib is sourced, never executed, and configured entirely by the
+# KEENETIC_* environment variables, which is exactly how the ticket-02 mock
+# tests already point the client at the mock router.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/genkan-keenetic-lib.sh"
+
+kn_block(){ keenetic_policy_set "$1" deny >/dev/null; }
+kn_unblock(){ keenetic_policy_set "$1" allow >/dev/null; }
+kn_is_blocked(){ [ "$(keenetic_policy_get "$1")" = deny ]; }
+
+kn_slow(){ cat >&2 <<'MSG'
+genkan-enforce: WARNING: the slow lane is nft-only in this build; slow is a
+no-op under GENKAN_ENFORCER=keenetic and nothing was changed. Keenetic
+per-client rate limiting (NDMS shaper) is a future option.
+MSG
+}
+kn_full(){ kn_slow "$@"; }
+
+# --- dispatcher -------------------------------------------------------------
+usage(){ echo "usage: genkan-enforce block|unblock|is_blocked|slow|full <mac>" >&2; exit 2; }
+
+main(){ [ $# -eq 2 ] || usage
+  local verb="$1" mac="$2"
+  ck_mac "$mac"
+  case "$ENFORCER:$verb" in
+    nft:block)      nft_block "$mac";;
+    nft:unblock)    nft_unblock "$mac";;
+    nft:is_blocked) nft_is_blocked "$mac";;
+    nft:slow)       nft_slow "$mac";;
+    nft:full)       nft_full "$mac";;
+    keenetic:block)      kn_block "$mac";;
+    keenetic:unblock)    kn_unblock "$mac";;
+    keenetic:is_blocked) kn_is_blocked "$mac";;
+    keenetic:slow)       kn_slow "$mac";;
+    keenetic:full)       kn_full "$mac";;
+    *) usage;;
+  esac
+}
+main "$@"
