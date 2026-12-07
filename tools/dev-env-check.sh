@@ -54,6 +54,35 @@ if docker ps --format '{{.Names}}' | grep -qx "$PG"; then
   fi
 fi
 
+say "Keenetic RCI mock (keenetic enforcer dev stand)"
+# The mock is the dev stand for the keenetic enforcer: the same canned router
+# the test/keenetic-mock-test.sh suite round-trips against. It binds the host
+# loopback only, so a broken or stale mock can never touch a real router.
+MOCK_C="genkan-keenetic-mock"
+if docker ps --format '{{.Names}}' | grep -qx "$MOCK_C"; then
+  ok "container '$MOCK_C' is running"
+elif curl -s --max-time 2 http://127.0.0.1:8790/healthz >/dev/null 2>&1; then
+  # Same port answering without the container means a host-run mock.py; that
+  # is a fine dev stand too, so do not stomp it by starting the container.
+  ok "mock answering on 127.0.0.1:8790 (host-run, not container)"
+else
+  if docker compose -f tools/keenetic-rci-mock/compose.yaml up -d --build >/dev/null 2>&1; then
+    ok "container '$MOCK_C' started"
+  else
+    bad "could not start the keenetic RCI mock"
+  fi
+fi
+# The mock image builds fast but not instantly; probe briefly before judging.
+for _ in $(seq 1 15); do
+  curl -s --max-time 2 http://127.0.0.1:8790/healthz >/dev/null 2>&1 && break
+  sleep 1
+done
+if curl -s --max-time 2 http://127.0.0.1:8790/healthz >/dev/null 2>&1; then
+  ok "mock answering on 127.0.0.1:8790"
+else
+  bad "keenetic mock not answering on 127.0.0.1:8790"
+fi
+
 say "Suites needing root (informational)"
 for s in test/firewall-test.sh test/container-test.sh test/release-test.sh; do
   [ -f "$s" ] && say "  $s"
