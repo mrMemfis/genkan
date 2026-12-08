@@ -151,3 +151,11 @@ keenetic_policy_set(){
   rci_post "$(jq -nc --arg m "$mac" --arg p "$policy" \
     '{ip:{hotspot:{profile:{($m):$p}}}}')"
 }
+
+# Per-client traffic counters as "mac rxbytes txbytes" lines (NDMS
+# monitor ip traffic). The counters are cumulative since the router booted,
+# so a caller that wants "bytes this minute" diffs two reads; the mock bumps
+# them on every read so a test can watch a device move without waiting.
+keenetic_traffic(){
+  rci_get monitor ip traffic | jq -r '.host[] | [.mac, .rxbytes, .txbytes] | @tsv'
+}
