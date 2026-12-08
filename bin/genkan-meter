@@ -121,7 +121,19 @@ if [ "${GENKAN_ENFORCER:-nft}" = keenetic ]; then
   . "$(dirname "$0")/genkan-keenetic-lib.sh"
   STATE_DIR="${GENKAN_STATE_DIR:-/var/lib/genkan}"
   STATE="$STATE_DIR/keenetic-traffic.tsv"
-  traffic=$(keenetic_traffic 2>/dev/null) || { echo "genkan-meter: cannot read router traffic stats; charging nobody this minute" >&2; traffic=""; }
+  # Fail open (ticket 06): a router that cannot be read charges nobody and
+  # changes no state, the outage is raised once through the notify contour
+  # (keenetic_note_down), and the first good read after it says the router is
+  # back (keenetic_note_up). The traffic baseline file is deliberately NOT
+  # touched on a failed read, so the diff after recovery compares against the
+  # last honest tick rather than against nothing.
+  if traffic=$(keenetic_traffic 2>/dev/null); then
+    keenetic_note_up
+  else
+    echo "genkan-meter: cannot read router traffic stats; charging nobody this minute" >&2
+    keenetic_note_down
+    traffic=""
+  fi
   active_macs=""
   if [ -n "$traffic" ]; then
     prev=""

@@ -4331,3 +4331,48 @@ drifted from config/db/load.sh.
   tools/proxmox/genkan.sh builds the LXC, installs Docker and brings up the
   dev profile, and both the script and its README mark what a user must
   configure for real use.
+
+## A dead router fails open, and says so (2026-12-08)
+
+Ticket 06. In keenetic mode the router is the enforcement point, so the day
+it stops answering (a restart, a firmware update, a dead power supply, a
+parent moving it) is the day enforcement could silently wedge: blocks
+half-applied, the meter charging on stale data, and nobody told. The rules
+now, shared by the meter and the reconcile through genkan-keenetic-lib.sh:
+
+- **Fail open, always.** A failed router read changes nothing: no policy
+  flip, no minute charged, no state write. Whatever access a device had, it
+  keeps. The database stays the source of truth, so nothing can be left
+  wedged in a state nobody asked for.
+- **One alert per outage, through the existing contour.** The first failed
+  read raises a single warn alert (category `router-down`, wording seeded in
+  schema-notify.sql) into the alerts table genkan-notify already reads; the
+  first success after the outage raises one `router-up`. A flag file in
+  GENKAN_STATE_DIR dedupes the outage so a minute-timer cannot buzz a parent
+  every minute, and a NOT EXISTS guard in the insert dedupes even a wiped
+  state dir. No new channel was invented: the alerts table is the contour.
+- **Retries back off.** The reconcile asks keenetic_backoff_due before
+  touching the router and skips the attempt (exit 0, logged) while the wait
+  has not run out. The wait doubles from KEENETIC_BACKOFF_BASE (30s) to
+  KEENETIC_BACKOFF_MAX (300s), so a dead router is probed less and less
+  instead of every timer tick forever. A skipped run exits 0 on purpose: the
+  outage has already been reported, and a timer going red every tick for a
+  known outage teaches nobody anything. The FIRST failed attempt still exits
+  non-zero, so the failure is loud exactly once per probe.
+- **Recovery catches up in both directions.** The first successful read
+  clears the backoff and the flag, raises `router-up`, and the same
+  reconcile run applies whatever the database says: a block a parent set
+  while the router was down lands, and so does an unblock. The meter's
+  traffic baseline file is deliberately not touched on a failed read, so the
+  first diff after recovery compares against the last honest tick.
+
+Chosen over the alternatives: failing closed (cutting every device because
+the router is unreachable) punishes the household for the box's own problem;
+alerting on every failed poll was rejected because a parent who gets sixty
+identical buzzes an hour learns to ignore the sixty-first, which is the same
+reasoning as genkan-notify's never-twice rule. Proven by
+test/keenetic-failopen-test.sh (32 checks): kill the mock mid-meter and the
+parent is notified once via a real genkan-notify delivery to a local
+webhook sink, nothing wedges, retries back off, and a restarted mock is
+caught up in both directions with the meter resuming from its last honest
+baseline.

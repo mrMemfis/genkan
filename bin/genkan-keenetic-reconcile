@@ -59,8 +59,28 @@ desired=$(psqll "SELECT lower(d.mac::text) FROM devices d
 # not in this list is not genkan's to touch.
 managed=$(psqll "SELECT lower(mac::text) FROM devices WHERE mac IS NOT NULL")
 
-router=$(keenetic_devices) \
-  || { echo "genkan-keenetic-reconcile: cannot read the router at ${KEENETIC_URL:-KEENETIC_URL-unset}; policies unchanged" >&2; exit 1; }
+# Fail open with backoff (ticket 06). While the router is unreachable the
+# database stays the source of truth and NOTHING is flipped, so no device can
+# be left wedged in a state the database did not ask for. The first failure
+# of an outage raises one warn alert through the notify contour
+# (keenetic_note_down); retries back off from KEENETIC_BACKOFF_BASE (30s) to
+# KEENETIC_BACKOFF_MAX (300s) so a dead router is not probed every timer
+# tick; and the first success after an outage clears the backoff, tells the
+# parent the router is back, and reconciles both directions in the same run.
+# A run skipped by the backoff exits 0: the outage has already been reported,
+# and a timer going red every tick for a known outage teaches nobody anything.
+if ! keenetic_backoff_due; then
+  echo "genkan-keenetic-reconcile: router unreachable and in retry backoff; policies unchanged" >&2
+  exit 0
+fi
+if ! router=$(keenetic_devices); then
+  keenetic_backoff_note_failure
+  keenetic_note_down
+  echo "genkan-keenetic-reconcile: cannot read the router at ${KEENETIC_URL:-KEENETIC_URL-unset}; policies unchanged; next attempt in ${KEENETIC_BACKOFF_WAIT:-30}s" >&2
+  exit 1
+fi
+keenetic_backoff_clear
+keenetic_note_up
 
 flipped=0; kept=0; skipped=0; failed=0
 while IFS=$'\t' read -r name mac ip policy; do
