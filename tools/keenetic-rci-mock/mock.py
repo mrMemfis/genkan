@@ -14,6 +14,9 @@ developed without a physical router:
                       {"ip":{"hotspot":{"profile":{...}}}}  set a device policy
                       ["monitor","ip","traffic"]      per-client rx/tx bytes
   GET  /healthz       mock-only extension, for dev-env-check and the test suite.
+  KEENETIC_MOCK_REQUEST_LOG=<file>  mock-only extension: append every /auth
+                      and /rci/ request to <file> as one JSON line each, so a
+                      test can assert the call sequence, not just final state.
 
 Canned data is fictional on purpose: TEST-NET IPs (192.0.2.0/24) and
 locally-administered MACs, so nothing in this file is a real household value.
@@ -60,10 +63,25 @@ if os.environ.get("KEENETIC_MOCK_DEVICES"):
 # see both "device moved traffic" and "device is idle" without waiting.
 TRAFFIC = {d["mac"]: {"rxbytes": 1024, "txbytes": 512} for d in DEVICES}
 
+# Optional request log (mock-only extension, like /healthz): when
+# KEENETIC_MOCK_REQUEST_LOG names a file, every /auth and /rci/ request is
+# appended to it as one JSON line, so a test can assert the CALL SEQUENCE the
+# enforcer made (auth first, then the policy set, then the policy set back)
+# and not just the state the router ended in. Off by default; nothing in the
+# mock answers differently because of it.
+REQLOG = os.environ.get("KEENETIC_MOCK_REQUEST_LOG", "")
+
 # One outstanding challenge per pending login is enough for a dev mock:
 # the NDMS client answers immediately, and a fresh 401 replaces it.
 challenge = None
 sessions = set()
+
+
+def logevent(kind, **fields):
+    if not REQLOG:
+        return
+    with open(REQLOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"kind": kind, **fields}) + "\n")
 
 
 def expected_hash(ch):
@@ -119,6 +137,7 @@ class Handler(BaseHTTPRequestHandler):
                 # sends the realm and challenge as 401 headers, never in the
                 # body, and the hash scheme comes from keencli.
                 challenge = secrets.token_hex(16)
+                logevent("auth-challenge")
                 self._send(401, {"error": "unauthorized"},
                            {"X-NDM-Realm": REALM, "X-NDM-Challenge": challenge})
                 return
@@ -127,18 +146,21 @@ class Handler(BaseHTTPRequestHandler):
                     str(body.get("password", "")), want):
                 token = secrets.token_urlsafe(24)
                 sessions.add(token)
+                logevent("auth-ok")
                 self._send(200, {"authenticated": True},
                            {"Set-Cookie": f"ndm_auth={token}; Path=/"})
             else:
                 # NDMS re-challenges on a bad answer; do the same so a client
                 # can retry without a fresh unauthenticated round trip.
                 challenge = secrets.token_hex(16)
+                logevent("auth-fail")
                 self._send(401, {"error": "unauthorized"},
                            {"X-NDM-Realm": REALM, "X-NDM-Challenge": challenge})
             return
 
         if self.path == "/rci/":
             if not self._authed():
+                logevent("rci-unauth")
                 self._send(401, {"error": "unauthorized"})
                 return
             req = self._read_body()
@@ -151,6 +173,9 @@ class Handler(BaseHTTPRequestHandler):
         # NDMS accepts either a path array (a query, e.g. ["show", ...]) or an
         # object (a command/set, e.g. {"ip": {...}}). Match on that shape.
         if isinstance(req, list):
+            op = {"list": "list", "profile": "profile", "traffic": "traffic"}.get(
+                req[-1] if req else "", "other")
+            logevent("rci", op=op)
             if req == ["show", "ip", "hotspot", "list"]:
                 self._send(200, {"list": [
                     {"name": d["name"], "mac": d["mac"], "ip": d["ip"]}
@@ -175,6 +200,7 @@ class Handler(BaseHTTPRequestHandler):
         elif isinstance(req, dict):
             profile = req.get("ip", {}).get("hotspot", {}).get("profile")
             if isinstance(profile, dict):
+                logevent("rci", op="set", policies=profile)
                 known = {d["mac"]: d for d in DEVICES}
                 for mac, policy in profile.items():
                     if mac not in known or policy not in ("allow", "deny"):
