@@ -4376,3 +4376,22 @@ parent is notified once via a real genkan-notify delivery to a local
 webhook sink, nothing wedges, retries back off, and a restarted mock is
 caught up in both directions with the meter resuming from its last honest
 baseline.
+
+### Keenetic mode gets its manual, and the router login lives in secrets.env (2026-12-08)
+
+Ticket 07 documents keenetic mode for an upstream reader (docs/KEENETIC.md).
+Two small decisions fell out of writing it:
+
+- **KEENETIC_URL / KEENETIC_USER / KEENETIC_PASSWORD live in secrets.env.**
+  The kids-* systemd units already read that file as their EnvironmentFile,
+  so the meter and any timer a household adds for the reconcile pick the
+  router login up with no new plumbing, and the password lands in the one
+  gitignored file the household already guards. A separate env file or unit
+  edits would have been a second place to leak from.
+- **The doc says what does not work before it says what does.** The slow
+  lane is nft-only (a logged no-op in keenetic mode, with the NDMS shaper
+  named as the future option), shared-device cuts, the dinner pause and the
+  whole-house cut are not projected to the router, and no timer is
+  installed for the reconcile: the household schedules it. A reader who
+  enables keenetic mode from the doc alone should not discover any of that
+  by surprise.
