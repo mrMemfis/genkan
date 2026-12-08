@@ -4395,3 +4395,29 @@ Two small decisions fell out of writing it:
   installed for the reconcile: the household schedules it. A reader who
   enables keenetic mode from the doc alone should not discover any of that
   by surprise.
+
+### The MVP end-to-end runs in containers, and asserts the call sequence (2026-12-08)
+
+Ticket 08. test/keenetic-e2e-test.sh (31 checks) stands the whole MVP path
+up the way a Keenetic household would meet it: postgres, the mock router and
+the dev-agent (the genkan CLI with GENKAN_ENFORCER=keenetic and the docker
+socket, exactly the compose dev seat) each in its own throwaway container on
+a per-run docker network, nothing published but the mock on a scratch
+loopback port. Import, meter to time-out, policy deny, earn-back, policy
+allow, all from inside the agent container.
+
+Two decisions in it:
+
+- **The mock grew a request log, and the suite asserts the sequence, not
+  just the state.** KEENETIC_MOCK_REQUEST_LOG=<file> appends every /auth and
+  /rci/ call as one JSON line, a mock-only extension like /healthz and
+  KEENETIC_MOCK_DEVICES, off by default so no existing suite changes. Final
+  router state alone cannot show the router was told in the right order: the
+  suite checks the first call of the run is the auth challenge, every rci
+  call sits behind a successful login, the router was written to exactly
+  twice, and the writes are the time-out deny and then the earn-back allow,
+  the allow a fresh authenticated session of its own.
+- **Task completion is `genkan earn`.** It writes the identical
+  set_by=earned-back transition the portal quiz pass writes in credit(), the
+  same shortcut keenetic-flow-test took; driving a real quiz over HTTP from
+  inside the harness would re-prove portal-test, not the enforcer path.
