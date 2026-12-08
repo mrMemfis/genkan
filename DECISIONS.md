@@ -4291,3 +4291,43 @@ import, meter from router stats (baseline, active charged, idle free),
 out-of-time block landing as a router deny, the earned-back lift landing
 as allow, a parent's off and on reconciling the same way, idempotence,
 and a loud failure when the router is gone.
+
+### A dev profile in the one compose file, not a second stack (2026-12-08)
+
+Ticket 09 makes the whole application startable with docker compose from a
+fresh clone. The decision that shaped it: extend the root compose.yaml with
+a `dev` profile rather than ship a second compose file, because a second
+file would drift from the first exactly the way the demo's schema list once
+drifted from config/db/load.sh.
+
+- **Profiles are now coherent: island for production, dev for a laptop.**
+  deploy.sh has always started the stack with `--profile island`, but only
+  adguard actually carried that profile; gateway, portal and speedtest were
+  profile-less, which meant every `docker compose up` started the island
+  and a dev profile could never be brought up alone. All four production
+  services now carry `profiles: [island]`, so `--profile island up -d`
+  starts exactly what deploy.sh started before (verified against
+  `docker compose --profile island config`), and `--profile dev up -d`
+  starts only the dev services. The other production edit is that
+  secrets.env became an optional env_file, the same pattern portal.env
+  already used: a fresh clone has no secrets.env, and a missing file must
+  not stop compose from parsing. deploy.sh writes secrets.env before the
+  island starts, so a real deploy is unaffected.
+- **The dev stack is inert by construction, not by trust.** Dashboard and
+  portal run with GENKAN_DEMO=1 (every shell-out is a no-op), the database
+  is its own container with a throwaway password, and the only enforcement
+  point is the mock router. The dev-agent gets the docker socket so the
+  genkan CLI reaches the dev database with docker exec exactly as on a
+  host; that is a dev convenience and is precisely why it sits behind a
+  profile. Nothing in the production stack gets the socket.
+- **load.sh learned PG_DIRECT=1.** The schema load order lives in exactly
+  one place and the dev db-init container has no docker socket, so load.sh
+  can now talk to the database with a plain psql when PG_DIRECT=1 is set.
+  Default behaviour (docker exec) is unchanged and schema-test and
+  db-role-test still pass.
+- **The Proxmox installer installs the dev stack, and says so.** A real
+  island needs a kids NIC passed through to the container and the host
+  warden; automating that blind would be claiming a half-built feature.
+  tools/proxmox/genkan.sh builds the LXC, installs Docker and brings up the
+  dev profile, and both the script and its README mark what a user must
+  configure for real use.
