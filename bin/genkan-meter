@@ -107,6 +107,48 @@ psqll "
 # the next tick. The chain is read into a variable before matching: piped into
 # grep -q under pipefail, a match reads as a failure (SIGPIPE) and the rule
 # gets added again every minute. genkan-catmeter did exactly that, 16,359 times.
+# WHICH DEVICES WERE USED THIS MINUTE, in keenetic mode: the router's own
+# per-client byte counters (NDMS monitor ip traffic, via the ticket-02 RCI
+# client), diffed against the previous tick. There is no gateway container
+# and no any_dev nft set to read, so the router is the only honest source of
+# "moved real bytes". A device whose counters grew by GENERAL_ACTIVE_BYTES
+# or more since the last tick gets active_at stamped, and the same
+# three-minutes-of-activity rule the fallback below uses then decides who
+# the meter charges. The first tick after a start (or a router reboot, when
+# the counters go backwards) is a baseline and charges nobody: historic
+# bytes are not screen time.
+if [ "${GENKAN_ENFORCER:-nft}" = keenetic ]; then
+  . "$(dirname "$0")/genkan-keenetic-lib.sh"
+  STATE_DIR="${GENKAN_STATE_DIR:-/var/lib/genkan}"
+  STATE="$STATE_DIR/keenetic-traffic.tsv"
+  traffic=$(keenetic_traffic 2>/dev/null) || { echo "genkan-meter: cannot read router traffic stats; charging nobody this minute" >&2; traffic=""; }
+  active_macs=""
+  if [ -n "$traffic" ]; then
+    prev=""
+    [ -r "$STATE" ] && prev=$(cat "$STATE")
+    newstate=""
+    while IFS=$'\t' read -r m rx tx; do
+      [[ "$m" =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]] || continue
+      [[ "$rx" =~ ^[0-9]+$ && "$tx" =~ ^[0-9]+$ ]] || continue
+      m=$(printf '%s' "$m" | tr 'A-F' 'a-f')
+      tot=$((rx+tx))
+      old=$(printf '%s\n' "$prev" | awk -v m="$m" '$1==m {print $2+$3}')
+      if [ -n "$old" ] && [ "$tot" -ge "$old" ] && [ $((tot-old)) -ge "$GENERAL_ACTIVE_BYTES" ]; then
+        active_macs="$active_macs'$m',"
+      fi
+      newstate="$newstate$m\t$rx\t$tx\n"
+    done <<<"$traffic"
+    # No readable state file means no diff next tick either, so the meter
+    # would charge nobody forever: say so loudly rather than go quietly blind.
+    if ! printf '%b' "$newstate" > "$STATE" 2>/dev/null; then
+      echo "genkan-meter: cannot write $STATE; router-traffic metering is blind until this is fixed" >&2
+    fi
+  fi
+  if [ -n "$active_macs" ]; then
+    psqll "UPDATE devices SET active_at=now() WHERE lower(mac::text) IN (${active_macs%,})" >/dev/null
+  fi
+  ACTIVE="AND d.active_at IS NOT NULL AND d.active_at > now() - interval '3 minutes'"
+else
 counter_ok=0
 if nftx list set inet kids any_dev >/dev/null 2>&1 \
    || printf 'table inet kids {\n  set any_dev { type ipv4_addr; flags dynamic; counter; }\n}\n' | nftx -f - 2>/dev/null; then
@@ -150,6 +192,7 @@ else
   ACTIVE="AND CASE WHEN d.active_at  IS NOT NULL THEN d.active_at  > now() - interval '3 minutes'
              WHEN d.present_at IS NOT NULL THEN d.present_at > now() - interval '3 minutes'
              ELSE d.last_seen > now() - interval '2 minutes' END"
+fi
 fi
 BASE="${BASE/ACTIVE_CLAUSE/$ACTIVE}"
 kids=$(psqll "$BASE$SLOW" 2>/dev/null) || kids=$(psqll "$BASE")
