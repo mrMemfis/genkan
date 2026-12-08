@@ -4242,3 +4242,52 @@ does not set the variable at all.
 
 test/enforcer-test.sh: 24 checks; the keenetic half round-trips against
 the mock router, the nft half drives a file-backed stand-in gateway.
+
+### The MVP flow on a Keenetic router: a reconciler, not new writers (2026-12-08)
+
+Ticket 05 wires the category_state transitions (out-of-time block, quiz or
+earn lift) to the ticket-03 enforcer dispatcher. The wiring is a new worker,
+bin/genkan-keenetic-reconcile, and deliberately NOT new calls inside
+bin/genkan or the portal.
+
+- **Postgres stays the desired state; the router is a projection of it.**
+  That is already the nft architecture: the portal's credit() and the
+  meter's out-of-time block write category_state and nothing else, and the
+  gateway container reconciles the firewall from the database every
+  fifteen seconds. A Keenetic household has no gateway container, so
+  genkan-keenetic-reconcile is that reconcile: it reads the same blocks
+  (rule 1 of blocked_device_ips, keyed by MAC) and drives genkan-enforce.
+  One writer to the router means the portal, the meter, the CLI and any
+  future control are all wired at once, with no per-callsite plumbing.
+- **Only imported devices are managed.** A MAC must be in the devices
+  table (genkan-keenetic-import put it there) AND registered on the
+  router. A router device genkan has never imported keeps whatever policy
+  a parent set by hand; the reconcile counts it and leaves it alone.
+- **Both directions reconcile.** A block that lifted in the database
+  becomes allow on the router, and a hand-flipped router policy is pulled
+  back to what the database says. Same semantics as the nft set, which the
+  gateway rebuilds from the database every tick.
+- **Scope is category_state on personal devices.** Shared-device cuts
+  (device_state), the dinner pause and the whole-house cut are not
+  projected to the router yet; in a keenetic household those controls
+  still only record state. Said plainly here so nobody reads the seam as
+  finished.
+- **Metering input in keenetic mode is the router's own counters.**
+  genkan-meter diffs NDMS monitor ip traffic between ticks (state in
+  $GENKAN_STATE_DIR/keenetic-traffic.tsv, default /var/lib/genkan) and
+  stamps active_at on a device that moved GENERAL_ACTIVE_BYTES or more;
+  the existing activity rule then charges it. The first tick is a baseline
+  and charges nobody: historic bytes are not screen time. If the state
+  file cannot be written the meter says so loudly, because a meter that
+  cannot diff would quietly charge nobody forever.
+- **Scheduling is the household's step.** The reconcile is a oneshot
+  command like the import; nothing installs a timer for it yet, because no
+  deployed household runs keenetic mode. Wiring a systemd timer is the
+  remaining work before a real router household, and is deliberately not
+  claimed here.
+
+test/keenetic-flow-test.sh: 28 checks, the whole slice against the mock:
+import, meter from router stats (baseline, active charged, idle free),
+out-of-time block landing as a router deny, the earned-back lift landing
+as allow, a parent's off and on reconciling the same way, idempotence,
+and a loud failure when the router is gone.
