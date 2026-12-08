@@ -230,6 +230,8 @@ Today the `alerts` table is written by these:
 | `self-harm`, `tor`, `darknet`, `drugs`, `proxy-vpn`, … | `bin/genkan-alerts`, from flagged DNS lookups | from `flag_domains` |
 | `iot-policy` | `bin/genkan-iot-policy` when the household policy does not apply cleanly | `warn` / `urgent` |
 | `gateway` | `gateway/entrypoint.sh`, mostly the segment guard | `urgent` |
+| `router-down` | the keenetic meter or reconcile when the router stops answering (once per outage; fail-open, nothing is changed) | `warn` |
+| `router-up` | the keenetic meter or reconcile when the router answers again and has been caught up | `warn` |
 | `motion` | the dashboard (dashboard/cameras.mjs): a camera with motion alerts on saw what the parent chose (movement, a person, a pet, a vehicle), from the camera's own detection. Then quiet for the camera's gap (10 minutes) | `warn`, or `urgent` if set |
 | `bark` | `genkan-barkwatch` (docs/CAMERAS.md): a camera with bark alerts on has heard a dog barking for the camera's number of minutes in a row (2 by default), then a reminder every 10 minutes while it carries on | `warn`, or `urgent` if set |
 | `alarm` | `genkan-barkwatch`: a camera with alarm alerts on has heard an alarm or a siren (a house alarm, a car alarm, a smoke alarm) on 10 of the last 20 seconds, then a reminder every 10 minutes while it sounds | `urgent` by default, so it comes through quiet hours |

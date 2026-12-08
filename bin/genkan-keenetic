@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# genkan:summary=Operator CLI over genkan-keenetic-lib.sh: list registered router devices and get/set per-device internet policy against the Keenetic RCI API.
+# Thin operator shell over the Keenetic RCI client library
+# (bin/genkan-keenetic-lib.sh). The enforcer (tickets 03+) drives the library
+# directly; this exists so a human can poke the same code path the enforcer
+# will use, against the mock in tests and against a real router in the field,
+# with nothing but environment variables for config.
+#
+#   KEENETIC_URL=http://127.0.0.1:8790 KEENETIC_USER=admin KEENETIC_PASSWORD=admin \
+#     genkan-keenetic devices
+#   genkan-keenetic get-policy 02:42:ac:11:00:02
+#   genkan-keenetic set-policy 02:42:ac:11:00:02 deny
+#
+# devices: one TSV line per registered hotspot device (name, MAC, IP, policy).
+# get-policy: the device's current internet policy (allow/deny/none).
+# set-policy: set it, then print the whole profile so the change is visible.
+set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/genkan-keenetic-lib.sh"
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  devices)
+    keenetic_devices ;;
+  get-policy)
+    keenetic_policy_get "${1:?usage: genkan-keenetic get-policy <mac>}" ;;
+  set-policy)
+    keenetic_policy_set "${1:?usage: genkan-keenetic set-policy <mac> <allow|deny>}" \
+                        "${2:?usage: genkan-keenetic set-policy <mac> <allow|deny>}" ;;
+  *)
+    echo "usage: genkan-keenetic {devices|get-policy <mac>|set-policy <mac> <allow|deny>}" >&2
+    exit 2 ;;
+esac

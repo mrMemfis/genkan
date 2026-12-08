@@ -184,6 +184,22 @@ Every parental control product should have this section and almost none do.
 
 ## Getting started
 
+No hardware yet? The whole application runs from a fresh clone with Docker
+Compose, against a fictional household and a mock router, so you can look
+around before buying anything:
+
+```bash
+docker compose --profile dev up -d --build
+# dashboard: http://127.0.0.1:8899   portal: http://127.0.0.1:8890
+docker compose --profile dev exec dev-agent genkan-keenetic-import
+docker compose --profile dev exec dev-agent genkan-keenetic-reconcile
+```
+
+The dev stack is inert by construction (demo mode, its own database, a mock
+router), and the production services in `compose.yaml` are untouched by it.
+On Proxmox VE, `tools/proxmox/` has a community-scripts style installer that
+builds the same stack in an LXC.
+
 You need a computer with two network connections (built-in ethernet plus a USB
 ethernet adapter is the usual answer, about NZD 30), and a WiFi access point,
 which can be your old router in bridge mode.

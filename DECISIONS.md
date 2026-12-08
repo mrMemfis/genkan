@@ -4215,3 +4215,209 @@ YAMNet scores, so no new model, container or connection to the camera.
   role kids_bark: renaming them would touch every box for no gain.
   barkwatch-test 32 (12 new, including a siren through a stand-in camera and
   the hub raising one urgent alarm and the barking dog raising neither).
+
+### One enforcement seam, two enforcement points (2026-12-07)
+
+Every control that cuts a device now funnels through bin/genkan-enforce,
+which speaks to exactly one of two backends, chosen by GENKAN_ENFORCER:
+'nft' (the default; the gateway kids table, exactly the calls bin/genkan
+has always made) or 'keenetic' (an NDMS router through the RCI client,
+bin/genkan-keenetic-lib.sh). The default is nft and the shipped system
+does not set the variable at all.
+
+- **The device is a MAC address.** It is the only key both backends share;
+  the nft path resolves it to current and reserved IPs through the
+  database, the Keenetic path takes it verbatim.
+- **The seam enforces only.** It writes no category_state, device_state or
+  block_events; desired state and the audit trail stay with the caller, and
+  on the nft path the gateway reconciler remains the source of truth.
+- **The slow lane is nft-only.** It is an nftables concept end to end
+  (slow_all, the throttle chain, schema-slow.sql) and there is no NDMS RCI
+  call for per-client shaping behind this seam, so in keenetic mode slow
+  and full log a warning and change nothing. Keenetic per-client rate
+  limiting (NDMS shaper) is a future option.
+- **Block never fakes success.** A MAC with no known addresses, or
+  addresses the firewall refused, returns non-zero with a warning, the
+  same rule genkan internet() has always followed.
+
+test/enforcer-test.sh: 24 checks; the keenetic half round-trips against
+the mock router, the nft half drives a file-backed stand-in gateway.
+
+### The MVP flow on a Keenetic router: a reconciler, not new writers (2026-12-08)
+
+Ticket 05 wires the category_state transitions (out-of-time block, quiz or
+earn lift) to the ticket-03 enforcer dispatcher. The wiring is a new worker,
+bin/genkan-keenetic-reconcile, and deliberately NOT new calls inside
+bin/genkan or the portal.
+
+- **Postgres stays the desired state; the router is a projection of it.**
+  That is already the nft architecture: the portal's credit() and the
+  meter's out-of-time block write category_state and nothing else, and the
+  gateway container reconciles the firewall from the database every
+  fifteen seconds. A Keenetic household has no gateway container, so
+  genkan-keenetic-reconcile is that reconcile: it reads the same blocks
+  (rule 1 of blocked_device_ips, keyed by MAC) and drives genkan-enforce.
+  One writer to the router means the portal, the meter, the CLI and any
+  future control are all wired at once, with no per-callsite plumbing.
+- **Only imported devices are managed.** A MAC must be in the devices
+  table (genkan-keenetic-import put it there) AND registered on the
+  router. A router device genkan has never imported keeps whatever policy
+  a parent set by hand; the reconcile counts it and leaves it alone.
+- **Both directions reconcile.** A block that lifted in the database
+  becomes allow on the router, and a hand-flipped router policy is pulled
+  back to what the database says. Same semantics as the nft set, which the
+  gateway rebuilds from the database every tick.
+- **Scope is category_state on personal devices.** Shared-device cuts
+  (device_state), the dinner pause and the whole-house cut are not
+  projected to the router yet; in a keenetic household those controls
+  still only record state. Said plainly here so nobody reads the seam as
+  finished.
+- **Metering input in keenetic mode is the router's own counters.**
+  genkan-meter diffs NDMS monitor ip traffic between ticks (state in
+  $GENKAN_STATE_DIR/keenetic-traffic.tsv, default /var/lib/genkan) and
+  stamps active_at on a device that moved GENERAL_ACTIVE_BYTES or more;
+  the existing activity rule then charges it. The first tick is a baseline
+  and charges nobody: historic bytes are not screen time. If the state
+  file cannot be written the meter says so loudly, because a meter that
+  cannot diff would quietly charge nobody forever.
+- **Scheduling is the household's step.** The reconcile is a oneshot
+  command like the import; nothing installs a timer for it yet, because no
+  deployed household runs keenetic mode. Wiring a systemd timer is the
+  remaining work before a real router household, and is deliberately not
+  claimed here.
+
+test/keenetic-flow-test.sh: 28 checks, the whole slice against the mock:
+import, meter from router stats (baseline, active charged, idle free),
+out-of-time block landing as a router deny, the earned-back lift landing
+as allow, a parent's off and on reconciling the same way, idempotence,
+and a loud failure when the router is gone.
+
+### A dev profile in the one compose file, not a second stack (2026-12-08)
+
+Ticket 09 makes the whole application startable with docker compose from a
+fresh clone. The decision that shaped it: extend the root compose.yaml with
+a `dev` profile rather than ship a second compose file, because a second
+file would drift from the first exactly the way the demo's schema list once
+drifted from config/db/load.sh.
+
+- **Profiles are now coherent: island for production, dev for a laptop.**
+  deploy.sh has always started the stack with `--profile island`, but only
+  adguard actually carried that profile; gateway, portal and speedtest were
+  profile-less, which meant every `docker compose up` started the island
+  and a dev profile could never be brought up alone. All four production
+  services now carry `profiles: [island]`, so `--profile island up -d`
+  starts exactly what deploy.sh started before (verified against
+  `docker compose --profile island config`), and `--profile dev up -d`
+  starts only the dev services. The other production edit is that
+  secrets.env became an optional env_file, the same pattern portal.env
+  already used: a fresh clone has no secrets.env, and a missing file must
+  not stop compose from parsing. deploy.sh writes secrets.env before the
+  island starts, so a real deploy is unaffected.
+- **The dev stack is inert by construction, not by trust.** Dashboard and
+  portal run with GENKAN_DEMO=1 (every shell-out is a no-op), the database
+  is its own container with a throwaway password, and the only enforcement
+  point is the mock router. The dev-agent gets the docker socket so the
+  genkan CLI reaches the dev database with docker exec exactly as on a
+  host; that is a dev convenience and is precisely why it sits behind a
+  profile. Nothing in the production stack gets the socket.
+- **load.sh learned PG_DIRECT=1.** The schema load order lives in exactly
+  one place and the dev db-init container has no docker socket, so load.sh
+  can now talk to the database with a plain psql when PG_DIRECT=1 is set.
+  Default behaviour (docker exec) is unchanged and schema-test and
+  db-role-test still pass.
+- **The Proxmox installer installs the dev stack, and says so.** A real
+  island needs a kids NIC passed through to the container and the host
+  warden; automating that blind would be claiming a half-built feature.
+  tools/proxmox/genkan.sh builds the LXC, installs Docker and brings up the
+  dev profile, and both the script and its README mark what a user must
+  configure for real use.
+
+## A dead router fails open, and says so (2026-12-08)
+
+Ticket 06. In keenetic mode the router is the enforcement point, so the day
+it stops answering (a restart, a firmware update, a dead power supply, a
+parent moving it) is the day enforcement could silently wedge: blocks
+half-applied, the meter charging on stale data, and nobody told. The rules
+now, shared by the meter and the reconcile through genkan-keenetic-lib.sh:
+
+- **Fail open, always.** A failed router read changes nothing: no policy
+  flip, no minute charged, no state write. Whatever access a device had, it
+  keeps. The database stays the source of truth, so nothing can be left
+  wedged in a state nobody asked for.
+- **One alert per outage, through the existing contour.** The first failed
+  read raises a single warn alert (category `router-down`, wording seeded in
+  schema-notify.sql) into the alerts table genkan-notify already reads; the
+  first success after the outage raises one `router-up`. A flag file in
+  GENKAN_STATE_DIR dedupes the outage so a minute-timer cannot buzz a parent
+  every minute, and a NOT EXISTS guard in the insert dedupes even a wiped
+  state dir. No new channel was invented: the alerts table is the contour.
+- **Retries back off.** The reconcile asks keenetic_backoff_due before
+  touching the router and skips the attempt (exit 0, logged) while the wait
+  has not run out. The wait doubles from KEENETIC_BACKOFF_BASE (30s) to
+  KEENETIC_BACKOFF_MAX (300s), so a dead router is probed less and less
+  instead of every timer tick forever. A skipped run exits 0 on purpose: the
+  outage has already been reported, and a timer going red every tick for a
+  known outage teaches nobody anything. The FIRST failed attempt still exits
+  non-zero, so the failure is loud exactly once per probe.
+- **Recovery catches up in both directions.** The first successful read
+  clears the backoff and the flag, raises `router-up`, and the same
+  reconcile run applies whatever the database says: a block a parent set
+  while the router was down lands, and so does an unblock. The meter's
+  traffic baseline file is deliberately not touched on a failed read, so the
+  first diff after recovery compares against the last honest tick.
+
+Chosen over the alternatives: failing closed (cutting every device because
+the router is unreachable) punishes the household for the box's own problem;
+alerting on every failed poll was rejected because a parent who gets sixty
+identical buzzes an hour learns to ignore the sixty-first, which is the same
+reasoning as genkan-notify's never-twice rule. Proven by
+test/keenetic-failopen-test.sh (32 checks): kill the mock mid-meter and the
+parent is notified once via a real genkan-notify delivery to a local
+webhook sink, nothing wedges, retries back off, and a restarted mock is
+caught up in both directions with the meter resuming from its last honest
+baseline.
+
+### Keenetic mode gets its manual, and the router login lives in secrets.env (2026-12-08)
+
+Ticket 07 documents keenetic mode for an upstream reader (docs/KEENETIC.md).
+Two small decisions fell out of writing it:
+
+- **KEENETIC_URL / KEENETIC_USER / KEENETIC_PASSWORD live in secrets.env.**
+  The kids-* systemd units already read that file as their EnvironmentFile,
+  so the meter and any timer a household adds for the reconcile pick the
+  router login up with no new plumbing, and the password lands in the one
+  gitignored file the household already guards. A separate env file or unit
+  edits would have been a second place to leak from.
+- **The doc says what does not work before it says what does.** The slow
+  lane is nft-only (a logged no-op in keenetic mode, with the NDMS shaper
+  named as the future option), shared-device cuts, the dinner pause and the
+  whole-house cut are not projected to the router, and no timer is
+  installed for the reconcile: the household schedules it. A reader who
+  enables keenetic mode from the doc alone should not discover any of that
+  by surprise.
+
+### The MVP end-to-end runs in containers, and asserts the call sequence (2026-12-08)
+
+Ticket 08. test/keenetic-e2e-test.sh (31 checks) stands the whole MVP path
+up the way a Keenetic household would meet it: postgres, the mock router and
+the dev-agent (the genkan CLI with GENKAN_ENFORCER=keenetic and the docker
+socket, exactly the compose dev seat) each in its own throwaway container on
+a per-run docker network, nothing published but the mock on a scratch
+loopback port. Import, meter to time-out, policy deny, earn-back, policy
+allow, all from inside the agent container.
+
+Two decisions in it:
+
+- **The mock grew a request log, and the suite asserts the sequence, not
+  just the state.** KEENETIC_MOCK_REQUEST_LOG=<file> appends every /auth and
+  /rci/ call as one JSON line, a mock-only extension like /healthz and
+  KEENETIC_MOCK_DEVICES, off by default so no existing suite changes. Final
+  router state alone cannot show the router was told in the right order: the
+  suite checks the first call of the run is the auth challenge, every rci
+  call sits behind a successful login, the router was written to exactly
+  twice, and the writes are the time-out deny and then the earn-back allow,
+  the allow a fresh authenticated session of its own.
+- **Task completion is `genkan earn`.** It writes the identical
+  set_by=earned-back transition the portal quiz pass writes in credit(), the
+  same shortcut keenetic-flow-test took; driving a real quiz over HTTP from
+  inside the harness would re-prove portal-test, not the enforcer path.

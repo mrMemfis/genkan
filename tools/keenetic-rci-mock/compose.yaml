@@ -1,0 +1,13 @@
+# Mock of the Keenetic NDMS RCI API (/rci/, challenge-response /auth) for
+# developing and testing the genkan keenetic enforcer without a router.
+# See mock.py for the protocol notes. Published on the host loopback only;
+# nothing here is reachable off the box.
+name: genkan-mock
+
+services:
+  keenetic-rci:
+    build: .
+    image: genkan-keenetic-rci-mock:latest
+    container_name: genkan-keenetic-mock
+    ports:
+      - "127.0.0.1:8790:8080"

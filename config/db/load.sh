@@ -19,6 +19,14 @@ DB="${1:?usage: load.sh <database> [postgres-container]}"
 PG="${2:-postgres}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
+# PG_DIRECT=1 talks to the database with a local psql instead of docker exec,
+# for running INSIDE a container that has no docker socket (the compose dev
+# stack's db-init service). The connection then comes from the usual
+# PGHOST/PGPORT/PGUSER/PGPASSWORD environment. Default behaviour is
+# unchanged: docker exec into the named container.
+PSQL(){ if [ "${PG_DIRECT:-0}" = 1 ]; then psql -U postgres -d "$DB" "$@"
+        else docker exec -i "$PG" psql -U postgres -d "$DB" "$@"; fi; }
+
 # Dependency order, verified end to end by test/schema-test.sh.
 # seed.sql is not optional. It carries the three child filter levels, without
 # which a parent cannot give a child a budget at all, and the always_allow
@@ -35,13 +43,13 @@ FILES=(schema schema-categories schema-time schema-safety
        schema-portal schema-watch)
 
 # The files end in GRANT ... TO kids_app, so the role has to exist first.
-docker exec -i "$PG" psql -U postgres -d "$DB" -qc \
+PSQL -qc \
   "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='kids_app')
      THEN CREATE ROLE kids_app; END IF; END \$\$;" >/dev/null
 
 fail=0
 for f in "${FILES[@]}"; do
-  err=$(docker exec -i "$PG" psql -U postgres -d "$DB" -q < "$HERE/$f.sql" 2>&1 | grep '^ERROR' | head -1 || true)
+  err=$(PSQL -q < "$HERE/$f.sql" 2>&1 | grep '^ERROR' | head -1 || true)
   if [ -n "$err" ]; then printf '  FAILED  %-26s %s\n' "$f.sql" "$err"; fail=1
   else printf '  loaded  %s\n' "$f.sql"; fi
 done
@@ -51,7 +59,7 @@ done
 # have created first, and keeping it out of the array means a new schema file
 # appended to FILES cannot accidentally land after it. See the top of that
 # file for why bin/kidnet is not a superuser any more.
-err=$(docker exec -i "$PG" psql -U postgres -d "$DB" -q < "$HERE/grants.sql" 2>&1 | grep '^ERROR' | head -1 || true)
+err=$(PSQL -q < "$HERE/grants.sql" 2>&1 | grep '^ERROR' | head -1 || true)
 if [ -n "$err" ]; then printf '  FAILED  %-26s %s\n' "grants.sql" "$err"; fail=1
 else printf '  loaded  %s\n' "grants.sql"; fi
 

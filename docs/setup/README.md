@@ -112,6 +112,8 @@ before Genkan's DHCP can fight your router's.
   start means, a device with no internet, rotating the AdGuard password,
   backing up and restoring the database.
 - [../AGENT.md](../AGENT.md): what to say to your agent, and what it runs.
+- [../KEENETIC.md](../KEENETIC.md): running the enforcement on a Keenetic
+  router instead of the gateway container.
 - [../../BUG-BOUNTY.md](../../BUG-BOUNTY.md): hand this one to your teenager.
 
 ## The ethos

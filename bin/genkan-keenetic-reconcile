@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# genkan:summary=Project category_state internet blocks onto Keenetic router policies through genkan-enforce; the keenetic-mode stand-in for the gateway's firewall reconcile.
+#
+# In nft mode Postgres holds desired state and the gateway container
+# reconciles the kids_block set from it every fifteen seconds
+# (gateway/entrypoint.sh). In keenetic mode there is no gateway container:
+# the enforcement point is the router, and this script is the reconcile.
+# It reads the same desired state (an internet block on a personal device,
+# whoever set it: the meter at zero minutes, a parent, a schedule) and
+# flips the router's per-device internet policy through the ticket-03
+# dispatcher, bin/genkan-enforce, which is the ONLY thing here that talks
+# to the router.
+#
+#   * Only devices genkan knows are managed: a MAC must be in the devices
+#     table (put there by genkan-keenetic-import) AND registered on the
+#     router. A router device genkan has never imported keeps whatever
+#     policy a parent set by hand; the reconcile counts it and leaves it.
+#   * Both directions reconcile, exactly like the nft set: a block that
+#     lifted in the database (a quiz passed, minutes granted) becomes
+#     allow on the router on the next run, and a hand-flipped router
+#     policy is pulled back to what the database says.
+#   * Scope is category_state on personal devices, matching the ticket.
+#     Shared-device cuts (device_state), the dinner pause and the
+#     whole-house cut are NOT projected to the router yet; in a keenetic
+#     household those controls still only record state.
+#   * Nothing here writes category_state, device_state or block_events;
+#     the transitions and their audit trail belong to the callers
+#     (bin/genkan, the portal, the meter), exactly as in nft mode.
+#
+# Configuration is environment, like the rest of the keenetic tooling:
+#   KEENETIC_URL / KEENETIC_USER / KEENETIC_PASSWORD   the router
+#   PG_CONTAINER / GENKAN_DB / GENKAN_DB_ROLE          the database
+# Runs as kids_agent: it needs SELECT on devices and category_state and
+# nothing more. Exits non-zero if any flip failed, so a timer running it
+# goes red instead of quietly leaving the router out of date.
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$HERE/genkan-keenetic-lib.sh"
+
+# The dispatcher must pick the router backend even when the caller's
+# environment says nothing (or says nft): this script only exists for
+# keenetic mode.
+export GENKAN_ENFORCER=keenetic
+
+PG_CONTAINER="${PG_CONTAINER:-postgres}"
+DB_NAME="${GENKAN_DB:-kids_network}"
+DB_ROLE="${GENKAN_DB_ROLE:-kids_agent}"
+psqll(){ docker exec -i "$PG_CONTAINER" psql -U "$DB_ROLE" -d "$DB_NAME" -tAc "$1" </dev/null; }
+
+# Desired: personal devices whose owner's internet is blocked, whoever set
+# the block. Mirrors rule 1 of the blocked_device_ips view the gateway
+# reconciles from, keyed by MAC because that is the router's key.
+desired=$(psqll "SELECT lower(d.mac::text) FROM devices d
+                   JOIN category_state cs ON cs.child_id = d.child_id
+                  WHERE cs.category = 'internet' AND cs.blocked
+                    AND d.category = 'personal' AND d.is_active
+                    AND d.mac IS NOT NULL")
+# Managed: every device genkan has imported. Anything on the router that is
+# not in this list is not genkan's to touch.
+managed=$(psqll "SELECT lower(mac::text) FROM devices WHERE mac IS NOT NULL")
+
+# Fail open with backoff (ticket 06). While the router is unreachable the
+# database stays the source of truth and NOTHING is flipped, so no device can
+# be left wedged in a state the database did not ask for. The first failure
+# of an outage raises one warn alert through the notify contour
+# (keenetic_note_down); retries back off from KEENETIC_BACKOFF_BASE (30s) to
+# KEENETIC_BACKOFF_MAX (300s) so a dead router is not probed every timer
+# tick; and the first success after an outage clears the backoff, tells the
+# parent the router is back, and reconciles both directions in the same run.
+# A run skipped by the backoff exits 0: the outage has already been reported,
+# and a timer going red every tick for a known outage teaches nobody anything.
+if ! keenetic_backoff_due; then
+  echo "genkan-keenetic-reconcile: router unreachable and in retry backoff; policies unchanged" >&2
+  exit 0
+fi
+if ! router=$(keenetic_devices); then
+  keenetic_backoff_note_failure
+  keenetic_note_down
+  echo "genkan-keenetic-reconcile: cannot read the router at ${KEENETIC_URL:-KEENETIC_URL-unset}; policies unchanged; next attempt in ${KEENETIC_BACKOFF_WAIT:-30}s" >&2
+  exit 1
+fi
+keenetic_backoff_clear
+keenetic_note_up
+
+flipped=0; kept=0; skipped=0; failed=0
+while IFS=$'\t' read -r name mac ip policy; do
+  [ -n "$mac" ] || continue
+  mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f')
+  if ! grep -qxF "$mac" <<<"$managed"; then skipped=$((skipped+1)); continue; fi
+  if grep -qxF "$mac" <<<"$desired"; then want=deny; else want=allow; fi
+  if [ "$policy" = "$want" ]; then kept=$((kept+1)); continue; fi
+  if [ "$want" = deny ]; then verb=block; else verb=unblock; fi
+  if "$HERE/genkan-enforce" "$verb" "$mac" >/dev/null; then
+    flipped=$((flipped+1))
+  else
+    failed=$((failed+1))
+    echo "genkan-keenetic-reconcile: WARNING: $verb $mac ($name) failed; the router does not match the database" >&2
+  fi
+done <<<"$router"
+
+echo "genkan-keenetic-reconcile: $flipped flipped, $kept already right, $skipped not imported (left alone), $failed failed"
+[ "$failed" = 0 ]

@@ -20,7 +20,13 @@ services:
     sysctls:
       net.ipv4.ip_forward: 1
       net.ipv6.conf.all.forwarding: 0
-    env_file: [secrets.env]
+    # Optional, like portal.env below: a fresh clone has no secrets.env yet,
+    # and a missing file must not stop `docker compose config` (or the dev
+    # profile) from parsing. deploy.sh always writes it before the island
+    # stack is started for real.
+    env_file:
+      - path: secrets.env
+        required: false
     environment:
       KIDS_GW_IP: ${KIDS_GW_IP:-192.168.60.1}
       KIDS_SUBNET: ${KIDS_SUBNET:-192.168.60.0/24}
@@ -28,6 +34,10 @@ services:
       ADGUARD_LOCAL: http://127.0.0.1:3000
     networks: [postgres]
     restart: unless-stopped
+    # The island profile is how deploy.sh starts this stack
+    # (`--profile island up -d`); keeping every production service behind it
+    # is what lets a fresh clone run `--profile dev` without the gateway.
+    profiles: [island]
     # AdGuard's web UI lives in this namespace on :3000. Publish it to the
     # host's loopback only; reach it over the tailnet via the host if needed.
     ports:
@@ -62,6 +72,7 @@ services:
       - ./portal/quizzes:/quizzes:ro
     command: node portal.mjs
     restart: unless-stopped
+    profiles: [island]
 
   # A speed test any device on the island can reach, including guests with no
   # VPN and no account. It measures the wifi leg and the internet leg
@@ -79,6 +90,7 @@ services:
       - ./speedtest:/app:ro
     command: node server.mjs
     restart: unless-stopped
+    profiles: [island]
 
   adguard:
     image: adguard/adguardhome:v0.107.79
@@ -112,10 +124,188 @@ services:
     restart: unless-stopped
     profiles: [island]   # enabled at deploy once config/adguard is finalised
 
+
+  # -------------------------------------------------------------------------
+  # The dev profile: the whole application on any docker host, no gateway, no
+  # kids NIC, no secrets.env. Everything below is inert by construction: the
+  # dashboard and portal run with GENKAN_DEMO=1 (every shell-out is a no-op),
+  # the database is its own container with a throwaway password, and the only
+  # enforcement point anywhere near it is the mock router. This is the stack
+  # a fresh clone starts with:
+  #
+  #   docker compose --profile dev up -d --build
+  #
+  # Then open the dashboard on http://127.0.0.1:8899 and the portal on
+  # http://127.0.0.1:8890. The production services above are untouched and
+  # still start exactly as before when no profile is given.
+  # -------------------------------------------------------------------------
+  dev-db:
+    image: postgres:16
+    container_name: genkan-dev-db
+    profiles: [dev]
+    environment:
+      POSTGRES_PASSWORD: dev
+      POSTGRES_DB: genkan_dev
+      TZ: Pacific/Auckland
+    volumes:
+      - dev-db:/var/lib/postgresql/data
+    networks: [dev]
+    # Not published: everything that needs it is on the dev network, and the
+    # agent reaches it with docker exec exactly as a host would.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d genkan_dev"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  # One-shot: loads the real schema through config/db/load.sh (PG_DIRECT=1,
+  # so it needs no docker socket), gives the least-privilege roles their dev
+  # logins, and seeds the made-up household from demo/ so the pages show
+  # something. Runs once; `docker compose --profile dev up` again is a no-op.
+  dev-db-init:
+    image: postgres:16
+    container_name: genkan-dev-db-init
+    profiles: [dev]
+    depends_on:
+      dev-db:
+        condition: service_healthy
+    environment:
+      PGHOST: dev-db
+      PGPASSWORD: dev
+      PG_DIRECT: 1
+      TZ: Pacific/Auckland
+    volumes:
+      - ./config/db:/db:ro
+      - ./demo:/demo:ro
+    command:
+      - bash
+      - -c
+      - |
+        set -e
+        psql -U postgres -d genkan_dev -qc "ALTER DATABASE genkan_dev SET timezone = 'Pacific/Auckland';"
+        bash /db/load.sh genkan_dev
+        psql -U postgres -d genkan_dev -qc "ALTER ROLE kids_app LOGIN PASSWORD 'dev';
+                                            ALTER ROLE kids_portal LOGIN PASSWORD 'dev';
+                                            ALTER ROLE kids_agent LOGIN PASSWORD 'dev';"
+        psql -U postgres -d genkan_dev -q -f /demo/seed.sql
+        psql -U postgres -d genkan_dev -q -f /demo/seed-learn.sql
+        echo "dev database ready: schema, roles and the made-up household loaded"
+    networks: [dev]
+    restart: "no"
+
+  dev-dashboard:
+    image: node:24-slim
+    container_name: genkan-dev-dashboard
+    profiles: [dev]
+    depends_on:
+      dev-db-init:
+        condition: service_completed_successfully
+    working_dir: /app
+    environment:
+      GENKAN_DEMO: "1"
+      TZ: Pacific/Auckland
+      BIND: 0.0.0.0
+      PORT: "8899"
+      KIDS_DB_URL: postgres://kids_app:dev@dev-db:5432/genkan_dev
+      QUIZ_DIR: /quizzes
+      DASH_TOKEN: genkan-dev
+      KIDS_GW_IP: 192.168.60.1
+    volumes:
+      # Mounted read-write, unlike the demo: npm ci needs somewhere to put
+      # node_modules on first start, and dashboard/node_modules is gitignored
+      # so the checkout stays clean.
+      - ./dashboard:/app
+      - ./portal/quizzes:/quizzes:ro
+    command: sh -c "npm ci --omit=dev --no-audit --no-fund >/dev/null 2>&1; exec node server.mjs"
+    networks: [dev]
+    ports:
+      - "${DEV_BIND:-127.0.0.1}:8899:8899"
+    restart: unless-stopped
+
+  dev-portal:
+    image: node:24-slim
+    container_name: genkan-dev-portal
+    profiles: [dev]
+    depends_on:
+      dev-db-init:
+        condition: service_completed_successfully
+    working_dir: /app
+    environment:
+      GENKAN_DEMO: "1"
+      TZ: Pacific/Auckland
+      BIND: 0.0.0.0
+      PORT: "8890"
+      KIDS_PORTAL_DB_URL: postgres://kids_portal:dev@dev-db:5432/genkan_dev
+      QUIZ_DIR: /quizzes
+    volumes:
+      - ./dashboard:/app
+      - ./portal/quizzes:/quizzes:ro
+    command: sh -c "npm ci --omit=dev --no-audit --no-fund >/dev/null 2>&1; exec node portal.mjs"
+    networks: [dev]
+    ports:
+      - "${DEV_BIND:-127.0.0.1}:8890:8890"
+    restart: unless-stopped
+
+  # The agent's seat: the repo mounted at /repo, the genkan CLI on PATH, and
+  # the docker socket so bin/genkan reaches the dev database with docker exec
+  # exactly as it does on a host. GENKAN_ENFORCER=keenetic and the KEENETIC_*
+  # variables point at the mock below, so the whole ticket-05 flow runs from
+  # here:
+  #
+  #   docker compose --profile dev exec dev-agent genkan-keenetic-import
+  #   docker compose --profile dev exec dev-agent genkan-keenetic-reconcile
+  #
+  # The socket is a dev convenience and is why this service is behind a
+  # profile: nothing in the production stack above gets it.
+  dev-agent:
+    build: ./tools/dev-agent
+    container_name: genkan-dev-agent
+    profiles: [dev]
+    depends_on:
+      dev-db-init:
+        condition: service_completed_successfully
+    working_dir: /repo
+    environment:
+      PATH: /repo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      PG_CONTAINER: genkan-dev-db
+      GENKAN_DB: genkan_dev
+      GENKAN_DB_ROLE: kids_agent
+      GENKAN_ENFORCER: keenetic
+      KEENETIC_URL: http://keenetic-mock:8080
+      KEENETIC_USER: admin
+      KEENETIC_PASSWORD: admin
+    volumes:
+      - .:/repo
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: sleep infinity
+    networks: [dev]
+    restart: unless-stopped
+
+  # The mock router (tools/keenetic-rci-mock/), as an optional extra: it is
+  # in the dev profile because the dev-agent points at it, and in its own
+  # keenetic profile so it can be started on its own:
+  #
+  #   docker compose --profile keenetic up -d
+  #
+  # Published on the host loopback only.
+  keenetic-mock:
+    build: ./tools/keenetic-rci-mock
+    container_name: genkan-dev-keenetic-mock
+    profiles: [dev, keenetic]
+    ports:
+      - "127.0.0.1:8787:8080"
+    networks: [dev]
+    restart: unless-stopped
+
 networks:
   postgres:
     external: true       # the shared postgres container's network
 
+  dev:
+    name: genkan-dev
+
 volumes:
   adguard-conf:
   adguard-work:
+  dev-db:
