@@ -224,7 +224,7 @@ keenetic_devices(){
     rci_get show ip hotspot | jq -r '
       .host[] | select(.registered == true)
       | [ (if (.hostname // "") != "" then .hostname else (.name // .mac) end),
-          .mac, (if (.ip // "") == "0.0.0.0" then "" else (.ip // "") end),
+          .mac, (.ip // "0.0.0.0"),
           (if .access == "permit" then "allow" elif .access == "deny" then "deny" else "none" end) ]
       | @tsv'
     return

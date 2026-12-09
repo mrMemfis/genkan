@@ -44,16 +44,18 @@ TSV=$(keenetic_devices) \
 
 # A device name is set by whoever registered the device, so treat it as
 # untrusted text: drop CR/LF (they would break the TSV line shape) and a tab
-# becomes a space. Rows need a real MAC; the IP may be empty (a registered
-# device that is offline right now has none — hopper-family firmware reports
-# 0.0.0.0 there, which the library already blanks) and lands as NULL: the
-# devices.reserved_ip UNIQUE constraint tolerates any number of NULLs but
-# would reject a second 0.0.0.0. A row with a PRESENT but malformed IP is
-# skipped, not fatal: it must not take the whole household's import down.
+# becomes a space. Rows need a real MAC; the IP of an OFFLINE device is the
+# placeholder 0.0.0.0 (a registered device that is away has none) and lands
+# as NULL: the devices.reserved_ip UNIQUE constraint tolerates any number of
+# NULLs but would reject a second 0.0.0.0. The placeholder is kept in the
+# TSV rather than blanked because IFS-whitespace parsing collapses empty
+# fields (that bug flipped every offline device on every reconcile run).
+# A row with a PRESENT but malformed IP is skipped, not fatal: it must not
+# take the whole household's import down.
 TSV=$(printf '%s\n' "$TSV" | awk -F'\t' 'BEGIN{OFS="\t"}
   { name=$1; gsub(/[\r\n]/, "", name); gsub(/\t/, " ", name)
     mac=tolower($2); ip=$3
-    if (ip == "") ip="\\N"
+    if (ip == "" || ip == "0.0.0.0") ip="\\N"
     else if (ip !~ /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/) next
     if (mac ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/)
       print name, mac, ip }')
