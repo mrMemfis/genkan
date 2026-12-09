@@ -72,24 +72,23 @@ _keenetic_curl(){
   curl -sf --max-time 10 -X "$method" "${KEENETIC_URL}${path}" "$@"
 }
 
-# Which router are we talking to? Classic NDMS hands the login challenge to
-# an anonymous POST /auth; hopper-family firmware answers that POST with a
-# bare 400 ("no session") and only a GET /auth earns the 401 with the
-# challenge headers. One probe of each settles it, and the answer is cached
-# for the life of the process. No -f here: the whole point is reading the
-# headers of a 401, which -f would turn into a bare exit code.
+# Which router are we talking to? A single anonymous GET /auth settles it:
+# hopper-family firmware answers with the 401 challenge headers AND a
+# session_cookie attribute in WWW-Authenticate (the answer will authorize
+# THAT cookie); classic NDMS treats GET /auth as unknown (the mock answers
+# 404) and only an empty POST earns the challenge there. The probe is a
+# plain GET on purpose: the old POST-first probe drew a 400 per run, and a
+# router with brute-force protection (observed: Netcraze Hopper, 2026-12)
+# counts those as failed logins and firewalls the caller off entirely.
 keenetic_dialect(){
   [ -n "$KEENETIC_DIALECT" ] && return 0
   local headers
-  headers=$(curl -s --max-time 10 -X POST "${KEENETIC_URL}/auth" -D - -o /dev/null) || true
-  if printf '%s' "$headers" | tr -d '\r' | grep -qi '^x-ndm-challenge:'; then
-    KEENETIC_DIALECT=classic; return 0
-  fi
   headers=$(curl -s --max-time 10 "${KEENETIC_URL}/auth" -D - -o /dev/null) || true
-  if printf '%s' "$headers" | tr -d '\r' | grep -qi '^x-ndm-challenge:'; then
+  if printf '%s' "$headers" | tr -d '\r' | grep -qi '^x-ndm-challenge:' \
+     && printf '%s' "$headers" | tr -d '\r' | grep -qi 'session_cookie='; then
     KEENETIC_DIALECT=hopper; return 0
   fi
-  echo "keenetic: ${KEENETIC_URL}/auth speaks neither NDMS dialect" >&2; return 1
+  KEENETIC_DIALECT=classic; return 0
 }
 
 # Challenge-response login. NDMS issues the realm and challenge ONLY as 401
