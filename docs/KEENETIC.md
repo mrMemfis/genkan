@@ -11,13 +11,18 @@ the gateway container.
 
 **Status: the core flow works and is tested; it is not the shipped default
 and nothing installs it for you.** Block and unblock, device import, time
-metering from the router's own counters, and fail-open alerting when the
-router stops answering all work and have test suites. The slow lane does
-not (see below), shared-device cuts, the dinner pause and the whole-house
-cut still only record state in the database, and no systemd timer is
-installed for the reconcile: scheduling it is your step, described below.
+metering from the router's own counters, the dinner pause, the whole-house
+cut, shared-device cuts and fail-open alerting when the router stops
+answering all work and have test suites; they project to the router's
+per-device internet policy within a minute (immediately for most, on the
+next reconcile pass always). The whole-internet slow lane projects to the
+hopper family's per-host traffic-shape where the firmware honours it, and
+fails loudly where it does not (see below). DNS-layer controls — gaming,
+media, study mode, per-category slow lanes — have no enforcement point on
+this stand and say so when pressed. No systemd timer is installed for the
+reconcile: scheduling it is your step, described below.
 Say it plainly: a keenetic household gets on/off control with time budgets,
-not the whole feature set.
+plus the slow lane on shaping-friendly firmware, not the whole feature set.
 
 ## How it fits together
 
@@ -148,18 +153,76 @@ unblock. The reasoning (why not fail closed, why one alert and not sixty)
 is in [../DECISIONS.md](../DECISIONS.md), "A dead router fails open, and
 says so".
 
-## The slow lane is nft-only
+## The slow lane: whole-internet only, and only where the firmware honours it
 
-The slow lane (drop a child to a trickle instead of cutting them off) is an
-nftables concept end to end: the `slow_all` set, the throttle chain, and the
-schema that feeds them. There is no NDMS call behind the enforcement seam
-for per-client shaping, so in keenetic mode `genkan slow` and `genkan full`
-log a warning and change nothing. Nobody's speed is touched.
+The whole-internet slow lane (drop a child to a trickle instead of cutting
+them off) maps to the hopper family's per-host traffic-shape: `genkan slow
+<kid> internet` writes the `slow` speed to `category_state` as always and
+then asks the router to shape that child's devices to the rate in
+`slow_settings`. Every shape write is read back. If the router accepted
+the patch but still reports the old shape — observed on a live hopper box,
+which answers 200 to the traffic-shape PATCH and silently ignores it —
+the command fails loudly, names the device, and does not pretend: a slow
+lane the router is not actually enforcing would be a false calm on the
+dashboard, which is worse than an honest error. The reconcile remembers
+the refusal in a flag file (`keenetic-shape-unsupported` under the state
+dir) and steps shape projection aside until you delete it after a firmware
+upgrade; the database stays the source of truth either way, so the state
+is not lost, only the router-side shaping is.
 
-Keenetic per-client rate limiting (the NDMS shaper) is a documented future
-option: the router can shape per client, so a future ticket could wire the
-slow lane to it. Until that exists, a keenetic household has on and off,
-not slow.
+On classic Keenetic firmware there is no per-client shaping call at all,
+so `genkan slow` / `genkan full` fail with the same honest error and
+nothing on the router is touched.
+
+The per-category slow lanes (`genkan slow <kid> gaming|video|social|media`)
+are DNS-layer concepts and do not exist in keenetic mode at all: the
+command says so, writes nothing, and exits non-zero.
+
+## Which dashboard controls work in keenetic mode
+
+The dashboard drives `bin/genkan`; in keenetic mode every control lands on
+the router's per-device internet policy or not at all.
+
+What works, and what it maps to:
+
+- **Internet off/on for a child** (button or `genkan off|on`): deny/allow
+  on that child's personal devices by MAC, immediately, read back after
+  the write. A lift only returns devices nothing else still blocks — a
+  bedtime or another live cut keeps its device denied.
+- **The meter's out-of-time cut and every lift** (earn, grant, quiz pass,
+  new day): the same seam, so a child cut for time is cut on the router
+  the minute the meter decides it, and comes back the minute time returns.
+- **The dinner pause and the whole-house cut**: deny every swept device
+  while the clock runs; allow exactly the ones nothing else still blocks
+  when it ends. `house on` cannot hand back what a dinner pause, a
+  bedtime or a parent's off still holds.
+- **Shared devices**: a shared device cut from the dashboard projects to
+  the router too. On hopper-family firmware the reconcile also keeps
+  shared devices registered, because an unregistered host is invisible to
+  the policy set there; classic firmware registers by definition.
+- **The whole-internet slow lane**: as above — real on hopper firmware
+  that honours traffic-shape, an honest error where it does not, absent
+  on classic firmware.
+- **`genkan status`**: one line per managed device with the router's
+  actual policy next to the database's desired state, and any gap
+  flagged (the reconcile closes it within a minute).
+
+What does not work, and why:
+
+- **Gaming off/on, media off/on, study mode**: these are DNS-category
+  cuts (gaming, video, social), and a keenetic stand has no DNS layer
+  under Genkan's control — the router's RCI exposes per-host internet
+  policy only, with no content categories. The command exits non-zero
+  and says exactly that; the state is not even recorded, so the
+  dashboard cannot show a cut that does not exist.
+- **Per-category slow lanes** (slow gaming/video/social/media): same
+  missing DNS layer; nothing is written.
+- **Anything nft-specific** (throttle chain, `slow_all` set): there is no
+  gateway container in this mode, so none of it is loaded.
+
+The reconcile is the safety net under all of the working controls: it
+re-reads the database every pass and pulls a hand-flipped or half-applied
+router policy back to what the database says, in both directions.
 
 ## Checking your work
 
@@ -167,8 +230,10 @@ The keenetic flow is covered by suites you can run against the mock router
 in this repo, no hardware needed:
 
     test/keenetic-client-test.sh     the RCI login and reads, against the mock
+    test/keenetic-mock-test.sh       the mock router itself
     test/keenetic-import-test.sh     the device import, idempotence included
     test/keenetic-flow-test.sh       import, metering, block and lift, end to end
+    test/keenetic-e2e-test.sh        container end-to-end: meter to deny, earn back to allow
     test/keenetic-failopen-test.sh   a dead router fails open and alerts once
     test/enforcer-test.sh            the seam itself, both backends
 
