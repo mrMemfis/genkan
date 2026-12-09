@@ -120,7 +120,9 @@ keenetic_note_up
 # user has decided the router schedule owns those devices, so genkan leaves
 # them alone entirely, exactly like devices it has not imported. The read is
 # dialect-shaped and never fatal: a router that cannot answer schedules just
-# has none.
+# has none. keenetic_devices ran inside $( ) above, so its dialect
+# autodetect was lost with the subshell — detect here, in this shell.
+keenetic_dialect >/dev/null
 if [ "$KEENETIC_DIALECT" = hopper ]; then schedpath="show ip hotspot"; schedjq='.host[]?'
 else schedpath="show ip hotspot list"; schedjq='.list[]?'; fi
 scheduled=$(rci_get $schedpath 2>/dev/null \
