@@ -112,6 +112,21 @@ fi
 keenetic_backoff_clear
 keenetic_note_up
 
+# Router-side schedules: a host with a schedule bound on the router (the
+# Keenetic UI's own bedtime feature) has its access flipped by the router
+# itself on the schedule's clock. Reconciling those hosts means fighting the
+# schedule every minute — the router always wins between our writes, the log
+# fills with phantom flips, and the family's existing bedtimes break. The
+# user has decided the router schedule owns those devices, so genkan leaves
+# them alone entirely, exactly like devices it has not imported. The read is
+# dialect-shaped and never fatal: a router that cannot answer schedules just
+# has none.
+if [ "$KEENETIC_DIALECT" = hopper ]; then schedpath="show ip hotspot"; schedjq='.host[]?'
+else schedpath="show ip hotspot list"; schedjq='.list[]?'; fi
+scheduled=$(rci_get $schedpath 2>/dev/null \
+  | jq -r "$schedjq | select(.schedule != null and .schedule != \"\") | .mac" \
+  | tr 'A-F' 'a-f' || true)
+
 # Hopper host registration, one read: managed shared devices must be
 # registered or the policy set cannot reach them. Classic routers list
 # registered devices by definition, so there is nothing to read there.
@@ -144,11 +159,12 @@ if [ "$shapes_on" = 1 ]; then
         AND cs.category='internet' AND NOT cs.blocked AND cs.speed='slow')")
 fi
 
-flipped=0; kept=0; skipped=0; failed=0; registered=0; shaped=0
+flipped=0; kept=0; skipped=0; failed=0; registered=0; shaped=0; scheduled_n=0
 while IFS=$'\t' read -r name mac ip policy; do
   [ -n "$mac" ] || continue
   mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f')
   if ! grep -qxF "$mac" <<<"$managed"; then skipped=$((skipped+1)); continue; fi
+  if grep -qxF "$mac" <<<"$scheduled"; then scheduled_n=$((scheduled_n+1)); continue; fi
 
   # Registration first: an unregistered host cannot hold a policy, and a
   # shared device the router does not list is invisible to every sweep.
@@ -198,5 +214,5 @@ while IFS=$'\t' read -r name mac ip policy; do
   fi
 done <<<"$router"
 
-echo "genkan-keenetic-reconcile: $flipped flipped, $kept already right, $skipped not imported (left alone), $registered registered, $shaped shaped, $failed failed"
+echo "genkan-keenetic-reconcile: $flipped flipped, $kept already right, $skipped not imported (left alone), $scheduled_n router-scheduled (left alone), $registered registered, $shaped shaped, $failed failed"
 [ "$failed" = 0 ]
