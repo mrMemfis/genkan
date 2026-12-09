@@ -111,8 +111,13 @@ bash "$R/bin/genkan-meter" >/dev/null 2>&1   # laptop moves bytes: one minute
 bash "$R/bin/genkan-meter" >/dev/null 2>&1   # second minute: Ana is out of time
 iseq "Ana is blocked out-of-time" "true/out-of-time" \
      "$(psql "SELECT blocked::text||'/'||set_by FROM category_state WHERE child_id=$A AND category='internet';")"
-out=$(reconcile); check "reconcile blocks the laptop on the router" "1 flipped" "$out"
-iseq "laptop policy is deny" "deny" "$(pol 02:42:ac:11:00:01)"
+# Ticket 10 made internet() enforce through the seam the moment the meter
+# cuts: the laptop was denied on the router when the out-of-time block
+# landed, not on the next reconcile pass. So the reconcile's job here is
+# to find nothing left to do and say so.
+iseq "the meter's cut already reached the router" "deny" "$(pol 02:42:ac:11:00:01)"
+out=$(reconcile); check "the reconcile sees the cut already in place" "0 flipped, 2 already right" "$out"
+iseq "laptop policy is still deny" "deny" "$(pol 02:42:ac:11:00:01)"
 iseq "no outage alerts while the router is healthy" "" "$(alerts)"
 
 echo "== 2. kill the mock while the meter runs: fail open, one alert, nothing wedges =="

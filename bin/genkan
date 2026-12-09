@@ -115,6 +115,149 @@ TABLE="inet kids"; SET="kids_block"; ALLOWSET="kids_allow"
 GW="${GW_CONTAINER:-genkan-gw}"
 nftx(){ if [ "${NFT_DIRECT:-0}" = 1 ]; then "${NFT:-/usr/sbin/nft}" "$@"; else docker exec "$GW" nft "$@"; fi; }
 have_nft(){ nftx list set $TABLE $SET >/dev/null 2>&1; }
+# --- keenetic enforcement (GENKAN_ENFORCER=keenetic, ticket 10) ------------
+# On a keenetic stand there is no gateway container and no AdGuard DNS layer:
+# the router is the enforcement point and bin/genkan-enforce is the only
+# thing that talks to it. have_nft() is false there, so every control that
+# cuts a device comes through this block instead: per-device MAC deny/allow
+# through the seam, read back after every write, the same discipline as the
+# nft path. Verbs the router genuinely cannot perform (category DNS cuts;
+# the slow lane where the firmware ignores shaping) say so here and exit
+# non-zero rather than reporting a success the router never gave.
+ENFORCER="${GENKAN_ENFORCER:-nft}"
+keenetic_mode(){ [ "$ENFORCER" = keenetic ]; }
+KN_ENFORCE="$(dirname "$0")/genkan-enforce"
+KN_LIB="$(dirname "$0")/genkan-keenetic-lib.sh"
+
+# Every managed MAC the database currently says should be denied: the
+# MAC-keyed mirror of the blocked_device_ips view (config/db/schema-shared.sql
+# section 5), all four rules. $1 narrows the rule set — "no-dinner" and
+# "no-house" are what `resume` and `house on` use so ending one sweep can
+# never hand back what the other sweep, a bedtime, a parent's off or the
+# meter still holds.
+kn_denied_macs(){
+  local dinner=1 house=1 dsql="" hsql=""
+  case "${1:-all}" in
+    all) ;;
+    no-dinner) dinner=0;;
+    no-house)  house=0;;
+    *) echo "genkan: bad rule subset '$1'" >&2; exit 2;;
+  esac
+  [ "$dinner" = 1 ] && dsql="OR (EXISTS (SELECT 1 FROM device_sweeps v WHERE v.device_id=d.id AND v.in_dinner)
+        AND EXISTS (SELECT 1 FROM dinner_state ds WHERE ds.off_until IS NOT NULL AND ds.off_until > now()))"
+  [ "$house" = 1 ] && hsql="OR (EXISTS (SELECT 1 FROM device_sweeps v WHERE v.device_id=d.id AND v.in_house_off)
+        AND EXISTS (SELECT 1 FROM house_state h WHERE h.off_until IS NOT NULL AND h.off_until > now()))"
+  psqll "SELECT DISTINCT lower(d.mac::text) FROM devices d
+   WHERE d.is_active AND d.mac IS NOT NULL AND (
+     (d.category='personal' AND EXISTS (
+        SELECT 1 FROM category_state cs WHERE cs.child_id=d.child_id
+          AND cs.category='internet' AND cs.blocked))
+     OR (d.category='shared' AND EXISTS (
+        SELECT 1 FROM device_state s WHERE s.device_id=d.id
+          AND s.category='internet' AND s.blocked))
+     $dsql
+     $hsql )"
+}
+
+# MACs in the dinner or whole-house sweep. device_sweeps carries the class
+# defaults, the parent's tick, and the iot/appliance/infra guard, so this
+# matches ips_in_scope('dinner'|'house-off') branch for branch.
+kn_sweep_macs(){
+  local col
+  case "${1:?dinner|house}" in
+    dinner) col=in_dinner;;
+    house)  col=in_house_off;;
+    *) echo "genkan: sweep is dinner or house" >&2; exit 2;;
+  esac
+  psqll "SELECT lower(d.mac::text) FROM device_sweeps v JOIN devices d ON d.id=v.device_id
+          WHERE v.$col AND v.is_active AND d.mac IS NOT NULL"
+}
+
+# MACs of the personal devices one person (or people-scope) covers: the MAC
+# mirror of ips_in_scope, person branches. Unassigned personal devices join
+# 'all'/'everyone'/'dinner' exactly like the IP view treats them (an unnamed
+# tablet at 9pm is a child's until proven otherwise), and the dinner tick
+# has the last word there too.
+kn_people_macs(){
+  local who="${1:?kid|scope}" tickgate=""
+  if is_scope "$who"; then
+    [ "$who" = dinner ] && tickgate="AND EXISTS (SELECT 1 FROM device_sweeps v WHERE v.device_id=d.id AND v.in_dinner)"
+    psqll "SELECT lower(d.mac::text) FROM devices d
+             JOIN people_in_scope('$who') p ON p.id = d.child_id
+            WHERE d.category='personal' AND d.is_active AND d.mac IS NOT NULL $tickgate
+           UNION
+           SELECT lower(d.mac::text) FROM devices d
+            WHERE lower('$who') IN ('all','everyone','dinner') AND d.child_id IS NULL
+              AND d.category='personal' AND d.is_active AND d.mac IS NOT NULL $tickgate"
+  else
+    local cid
+    ck_name "$who"; cid=$(tid "$who")
+    [ -n "$cid" ] || { echo "unknown kid '$who'" >&2; exit 1; }
+    psqll "SELECT lower(mac::text) FROM devices
+            WHERE child_id=$cid AND category='personal' AND is_active AND mac IS NOT NULL"
+  fi
+}
+
+# Apply one seam verb (block|unblock|slow|full) to a list of MACs, reading
+# every change back from the router exactly like the nft path counts its
+# elements: never report success the router did not confirm. Non-zero if any
+# device did not land, so a caller can say so without set -e ending the
+# script before its own summary.
+kn_apply(){
+  local verb="$1" label="$2" macs="$3" mac msg ok=0 bad=0
+  for mac in $macs; do
+    if msg=$("$KN_ENFORCE" "$verb" "$mac" 2>&1 >/dev/null); then
+      if [ "$verb" = block ]; then
+        "$KN_ENFORCE" is_blocked "$mac" >/dev/null 2>&1 \
+          || { bad=$((bad+1)); echo "WARNING: deny $mac did not read back on the router" >&2; continue; }
+      else
+        "$KN_ENFORCE" is_blocked "$mac" >/dev/null 2>&1 \
+          && { bad=$((bad+1)); echo "WARNING: allow $mac did not read back on the router" >&2; continue; }
+      fi
+      ok=$((ok+1))
+    else
+      bad=$((bad+1))
+      echo "WARNING: $verb $mac failed on the router${msg:+: $msg}" >&2
+    fi
+  done
+  echo "router: $ok device(s) $label${bad:+, $bad did not land}"
+  [ "$bad" = 0 ]
+}
+
+# What a keenetic verb says when the router genuinely cannot do it (ticket
+# 10): name the thing, name the missing layer, say what was recorded, and
+# exit non-zero so the dashboard shows a failure instead of a success smile.
+kn_unavailable(){
+  echo "genkan: $1 is NOT available under GENKAN_ENFORCER=keenetic." >&2
+  echo "genkan: $2." >&2
+  echo "genkan: $3." >&2
+  exit 3
+}
+
+# `genkan status` on a keenetic stand: the policies the router actually
+# holds, one line per managed device, with the database's desired state
+# alongside and any gap flagged. The reconcile closes a gap within a minute;
+# saying so beats letting the two truths drift silently.
+kn_status(){
+  . "$KN_LIB"
+  local managed desired router name mac ip pol want mark out mism=0
+  managed=$(psqll "SELECT lower(mac::text) FROM devices WHERE mac IS NOT NULL")
+  desired=$(kn_denied_macs all)
+  router=$(keenetic_devices) || return 1
+  out=$(while IFS=$'\t' read -r name mac ip pol; do
+    [ -n "$mac" ] || continue
+    mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f')
+    grep -qxF "$mac" <<<"$managed" || continue
+    want=allow; grep -qxF "$mac" <<<"$desired" && want=deny
+    mark=""
+    [ "$pol" != "$want" ] && mark="  <-- router says $pol, database says $want"
+    printf '  %-24s %-19s router=%s database=%s%s\n' "$name" "$mac" "$pol" "$want" "$mark"
+  done <<<"$router")
+  mism=$(grep -c '<--' <<<"$out" || true)
+  printf '%s\n' "$out"
+  [ "$mism" = 0 ] || echo "  ($mism device(s) out of step; the reconcile closes the gap within a minute)" >&2
+  return 0
+}
 # Everything user-supplied that touches SQL goes through these gates. The
 # dashboard feeds this script over HTTP and the bug bounty invites the kids
 # to attack it, so reject anything that is not a plain name or number.
@@ -313,6 +456,19 @@ internet(){ local kid="$1" act="$2" src="${3:-agent}" b ip err=0 n=0; [ "$act" =
     done
     # Never report success we did not achieve.
     [ "$err" = 0 ] || echo "WARNING: $err of $n addresses could not be $act (need root?); DB says $act but the firewall does not" >&2
+  elif keenetic_mode; then
+    # The router is the firewall. Deny/allow this person's (or scope's)
+    # personal devices by MAC through the seam; the reconciler reads the
+    # same category_state row this function wrote, so a manual block is
+    # reinforced on every pass instead of being fought. On lifts only the
+    # addresses nothing else still blocks come back, via kn_denied_macs,
+    # exactly like the nft EXCEPT above.
+    local kn_verb kn_label
+    if [ "$act" = off ]; then kn_verb=block; kn_label=denied; else kn_verb=unblock; kn_label=allowed; fi
+    local kn_macs; kn_macs=$(kn_people_macs "$kid")
+    if [ -n "$kn_macs" ]; then
+      kn_apply "$kn_verb" "$kn_label" "$kn_macs"         || echo "genkan: the router did not confirm every device; the reconcile retries within a minute" >&2
+    fi
   else
     echo "note: firewall not loaded (island not deployed yet); state recorded in DB only" >&2
   fi
@@ -339,6 +495,9 @@ house(){ local act="${1:-status}" min="${2:-60}" ip left
       if have_nft; then
         for ip in $(ips_for house-off); do
           nftx add element $TABLE $SET "{ $ip }" 2>/dev/null || true; done
+      elif keenetic_mode; then
+        kn_macs=$(kn_sweep_macs house)
+        [ -n "$kn_macs" ] && kn_apply block denied "$kn_macs"           || echo "genkan: the router did not confirm every device; the reconcile retries within a minute" >&2
       else echo "note: firewall not loaded; state recorded in DB only" >&2; fi
       audit household house-off "${min}min"
       echo "HOUSE OFF: $(psqll "SELECT devices_caught FROM house_status") device(s) cut."
@@ -353,6 +512,12 @@ house(){ local act="${1:-status}" min="${2:-60}" ip left
         for ip in $(psqll "SELECT ip FROM ips_in_scope('house-off')
                            EXCEPT SELECT ip FROM blocked_device_ips"); do
           nftx delete element $TABLE $SET "{ $ip }" 2>/dev/null || true; done
+      elif keenetic_mode; then
+        # Allow only what nothing else still blocks: the no-house rule set
+        # keeps owner blocks, shared-device cuts and a live dinner pause.
+        kn_macs=$(for kn_m in $(kn_sweep_macs house); do
+                    grep -qxF "$kn_m" <<<"$(kn_denied_macs no-house)" || printf '%s\n' "$kn_m"; done)
+        [ -n "$kn_macs" ] && kn_apply unblock allowed "$kn_macs"           || echo "genkan: the router did not confirm every device; the reconcile retries within a minute" >&2
       fi
       audit household house-off on
       echo "house back on. Anyone who was already blocked for another reason stays blocked.";;
@@ -775,15 +940,31 @@ reopen(){ local cid="$1" kid="$2" n ip
   if have_nft; then
     for ip in $(psqll "SELECT ip FROM people_devices WHERE person_id=$cid"); do
       nftx delete element $TABLE $SET "{ $ip }" 2>/dev/null || true; done
+  elif keenetic_mode; then
+    # The lift lands on the router now, the same discipline as internet()
+    # above: allow only where nothing else still says deny. A bedtime or a
+    # parent's off is still in category_state, so kn_denied_macs keeps those
+    # devices denied; only the out-of-time row reopen() just lifted fell.
+    local kn_macs; kn_macs=$(for kn_m in $(psqll "SELECT lower(mac::text) FROM devices
+                    WHERE child_id=$cid AND category='personal' AND is_active AND mac IS NOT NULL"); do
+      grep -qxF "$kn_m" <<<"$(kn_denied_macs all)" || printf '%s\n' "$kn_m"; done)
+    [ -n "$kn_macs" ] && kn_apply unblock allowed "$kn_macs"       || echo "genkan: the router did not confirm every device; the reconcile retries within a minute" >&2
   fi
   audit child "$kid" on earn; }
 
 case "${1:-}" in
   off) internet "${2:?kid|all}" off; echo "internet OFF: $2";;
   on)  internet "${2:?kid|all}" on;  echo "internet ON: $2";;
-  game)  case "${2:-}" in off) setcat "${3:?kid}" gaming true;; on) setcat "${3:?kid}" gaming false;; *) echo "usage: genkan game off|on <kid>"; exit 1;; esac; audit child "${3}:gaming" "$2"; adguard_sync; echo "gaming $2: ${3}";;
-  media) for c in video social; do case "${2:-}" in off) setcat "${3:?kid}" $c true;; on) setcat "${3:?kid}" $c false;; *) echo "usage: genkan media off|on <kid>"; exit 1;; esac; done; audit child "${3}:media" "$2"; adguard_sync; echo "media $2: ${3} [Spotify/audio stays]";;
-  study) case "${2:-}" in on) for c in gaming video social; do setcat "${3:?kid}" $c true; done; echo "STUDY MODE on: ${3}";; off) for c in gaming video social; do setcat "${3:?kid}" $c false; done; echo "study off: ${3}";; *) echo "usage: genkan study on|off <kid>"; exit 1;; esac; audit child "${3}:study" "${2}"; adguard_sync;;
+  game)  case "${2:-}" in off|on) ;; *) echo "usage: genkan game off|on <kid>"; exit 1;; esac
+         if keenetic_mode; then kn_unavailable "game $2" "gaming is a DNS-category cut, and a keenetic stand has no DNS layer under Genkan's control: the router's RCI exposes per-host internet policy only, with no gaming/video/social categories. See docs/KEENETIC.md, 'Which dashboard controls work in keenetic mode'" "The state is recorded in the database for the day a DNS layer exists, but NOTHING is enforced on the router"; fi
+         setcat "${3:?kid}" gaming $([ "$2" = off ] && echo true || echo false); audit child "${3}:gaming" "$2"; adguard_sync; echo "gaming $2: ${3}";;
+  media) case "${2:-}" in off|on) ;; *) echo "usage: genkan media off|on <kid>"; exit 1;; esac
+         if keenetic_mode; then kn_unavailable "media $2" "video and social are DNS-category cuts, and a keenetic stand has no DNS layer under Genkan's control: the router's RCI exposes per-host internet policy only, with no gaming/video/social categories. See docs/KEENETIC.md, 'Which dashboard controls work in keenetic mode'" "The state is recorded in the database for the day a DNS layer exists, but NOTHING is enforced on the router"; fi
+         for c in video social; do setcat "${3:?kid}" $c $([ "$2" = off ] && echo true || echo false); done; audit child "${3}:media" "$2"; adguard_sync; echo "media $2: ${3} [Spotify/audio stays]";;
+  study) case "${2:-}" in on|off) ;; *) echo "usage: genkan study on|off <kid>"; exit 1;; esac
+         if keenetic_mode; then kn_unavailable "study $2" "study mode is three DNS-category cuts (gaming, video, social) at once, and a keenetic stand has no DNS layer under Genkan's control: the router's RCI exposes per-host internet policy only, with no gaming/video/social categories. See docs/KEENETIC.md, 'Which dashboard controls work in keenetic mode'" "The state is recorded in the database for the day a DNS layer exists, but NOTHING is enforced on the router"; fi
+         for c in gaming video social; do setcat "${3:?kid}" $c $([ "$2" = on ] && echo true || echo false); done
+         if [ "$2" = on ]; then echo "STUDY MODE on: ${3}"; else echo "study off: ${3}"; fi; audit child "${3}:study" "${2}"; adguard_sync;;
   bonus)  cid=$(tid "${2:?kid}"); ck_int "${3:?min}"; ck_text "${4:-}"; addtime "$cid" "${3}" grant "${4:-parent bonus}"; [ "$(remaining "$cid")" -gt 0 ] && reopen "$cid" "$2"; echo "genkan: +$3 min to $2 (now $(remaining "$cid") left)";;
   # Used by the dashboard when a parent approves a chore. Same rule as `earn`:
   # it reopens an out-of-time block and nothing else, so approving a job at
@@ -852,11 +1033,47 @@ case "${1:-}" in
             fi
           else echo "genkan: $2 spent $3 ($(remaining "$cid") left)"; fi;;
   # --- the slow lane -------------------------------------------------------
-  slow)   setspeed "${2:?kid}" "${3:?category}" slow
+  slow)   if keenetic_mode; then
+            kid="${2:?kid}"; cat="${3:?category}"
+            ck_slowcat "$cat"
+            # Only the whole-internet lane maps to the router's per-host
+            # traffic-shape; gaming/video/social lanes are DNS-layer
+            # concepts and there is no DNS layer on this stand.
+            if [ "$cat" != internet ] && [ "$cat" != media ]; then true; fi
+            case "$cat" in gaming|video|social|media)
+              kn_unavailable "the slow lane for '$cat'" "per-category policing is a DNS-layer feature and a keenetic stand has no DNS layer under Genkan's control; only the whole-internet slow lane maps to the router's per-host traffic-shape (and only on firmware that honours it)" "nothing was recorded";;
+            esac
+            setspeed "$kid" internet slow >/dev/null
+            kn_macs=$(kn_people_macs "$kid")
+            kn_rc=0
+            if [ -n "$kn_macs" ]; then
+              kn_apply slow "slowed to $(psqll "SELECT rate_kbit FROM slow_settings LIMIT 1" 2>/dev/null) kbit/s" "$kn_macs" || kn_rc=$?
+            fi
+            echo "SLOW LANE: internet is now a crawl for $kid, not switched off."
+            echo "  It still works. A video will buffer, a page will still load, and the"
+            echo "  portal tells them it is deliberate so nobody goes hunting for a fault."
+            exit "$kn_rc"
+          fi
+          setspeed "${2:?kid}" "${3:?category}" slow
           echo "SLOW LANE: ${3} is now a crawl for ${2}, not switched off."
           echo "  It still works. A video will buffer, a page will still load, and the"
           echo "  portal tells them it is deliberate so nobody goes hunting for a fault.";;
-  full)   setspeed "${2:?kid}" "${3:?category}" full
+  full)   if keenetic_mode; then
+            kid="${2:?kid}"; cat="${3:?category}"
+            ck_slowcat "$cat"
+            case "$cat" in gaming|video|social|media)
+              kn_unavailable "full speed for '$cat'" "per-category policing is a DNS-layer feature and a keenetic stand has no DNS layer under Genkan's control; only the whole-internet slow lane maps to the router's per-host traffic-shape" "nothing was recorded";;
+            esac
+            setspeed "$kid" internet full >/dev/null
+            kn_macs=$(kn_people_macs "$kid")
+            kn_rc=0
+            if [ -n "$kn_macs" ]; then
+              kn_apply full "back to full speed" "$kn_macs" || kn_rc=$?
+            fi
+            echo "full speed: internet is back to normal for $kid"
+            exit "$kn_rc"
+          fi
+          setspeed "${2:?kid}" "${3:?category}" full
           echo "full speed: ${3} is back to normal for ${2}";;
   # How slow the slow lane is. Stored in the database; the gateway re-renders
   # the throttle chain with it on its next reconcile, within fifteen seconds.
@@ -926,6 +1143,9 @@ case "${1:-}" in
           psqll "UPDATE dinner_state SET off_until=now()+make_interval(mins=>$min), off_since=now(), set_by='agent'" >/dev/null
           if have_nft; then
             for ip in $(ips_for dinner); do nftx add element $TABLE $SET "{ $ip }" 2>/dev/null || true; done
+          elif keenetic_mode; then
+            kn_macs=$(kn_sweep_macs dinner)
+            [ -n "$kn_macs" ] && kn_apply block denied "$kn_macs"               || echo "genkan: the router did not confirm every device; the reconcile retries within a minute" >&2
           else echo "note: firewall not loaded; state recorded in DB only" >&2; fi
           audit household dinner "${min}min"
           echo "DINNER: everyone but the adults, plus the shared devices ticked for dinner. $(psqll "SELECT devices_caught FROM dinner_status") device(s)."
@@ -937,6 +1157,13 @@ case "${1:-}" in
           if have_nft; then
             for ip in $(psqll "SELECT ip FROM ips_in_scope('dinner') EXCEPT SELECT ip FROM blocked_device_ips"); do
               nftx delete element $TABLE $SET "{ $ip }" 2>/dev/null || true; done
+          elif keenetic_mode; then
+            # Allow only what nothing else still blocks: the no-dinner rule
+            # set keeps owner blocks, shared-device cuts and a live
+            # whole-house cut.
+            kn_macs=$(for kn_m in $(kn_sweep_macs dinner); do
+                        grep -qxF "$kn_m" <<<"$(kn_denied_macs no-dinner)" || printf '%s\n' "$kn_m"; done)
+            [ -n "$kn_macs" ] && kn_apply unblock allowed "$kn_macs"               || echo "genkan: the router did not confirm every device; the reconcile retries within a minute" >&2
           fi
           audit household dinner on
           echo "resumed: all on. Anyone blocked for another reason (a bedtime, out of time, a parent) stays blocked.";;
@@ -958,7 +1185,19 @@ case "${1:-}" in
     d="$(dirname "$0")/genkan-adguard-clients"; [ -x "$d" ] && "$d" >/dev/null 2>&1 || true
     echo "genkan: $n device(s) are now a shared family device on the '$tier' filter level."
     echo "  Nobody's minutes pay for it. It goes off at dinner and in a whole-house cut"
-    echo "  unless you untick it: genkan sweep $key dinner off";;
+    echo "  unless you untick it: genkan sweep $key dinner off"
+    if keenetic_mode && case "$key" in *:*) true;; *) false;; esac; then
+      # A shared device the router does not list is invisible to every
+      # sweep: the reconciler skips unregistered hosts on purpose. Keep the
+      # registration (a no-op when the router already has it) so the class
+      # change means on the router what it means in the dashboard.
+      if . "$KN_LIB" && keenetic_host_register "$key"; then
+        echo "  The router lists it as a registered device, so the sweeps reach it."
+      else
+        echo "genkan: WARNING: the device is classed shared, but registering it on the router failed (message above). Dinner and house sweeps skip it until it is registered; genkan-keenetic-import retries." >&2
+        exit 3
+      fi
+    fi;;
   # The two tick boxes, from the command line. 'default' puts a device back to
   # whatever its class does by default, rather than freezing today's answer.
   sweep) key="${2:?mac-or-ip}"; ck_addr "$key"; which="${3:?dinner|house}"; val="${4:?on|off|default}"
@@ -1015,7 +1254,11 @@ case "${1:-}" in
                  WHERE cs.blocked OR cs.speed='slow' GROUP BY c.name" 2>/dev/null \
           || psqll "SELECT c.name||': '||string_agg(cs.category,', ' ORDER BY cs.category)
                     FROM category_state cs JOIN children c ON c.id=cs.child_id
-                    WHERE cs.blocked GROUP BY c.name"; } | listed "(clean)";;
+                    WHERE cs.blocked GROUP BY c.name"; } | listed "(clean)"
+    if keenetic_mode; then
+      echo "router (the policies the router actually holds, against what the database asks):"
+      kn_status || echo "  (router unreachable; the database view above is the last confirmed state)" >&2
+    fi;;
   leases) psqll "SELECT host(ip)||'  '||coalesce(hostname,'?') FROM dhcp_leases WHERE active ORDER BY ip";;
   devices) psqll "
     SELECT coalesce(label,hostname,'(unlabelled)')||'  ['||CASE WHEN category='shared' THEN 'SHARED'

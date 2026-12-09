@@ -78,10 +78,13 @@ nft_is_blocked(){ local ip listed
   return 1; }
 
 # The slow lane is an nftables concept end to end (the slow_all set, the
-# throttle chain, config/db/schema-slow.sql). There is no NDMS RCI call for
-# per-client shaping behind this seam, so in keenetic mode slow/full are a
-# documented no-op: they log a warning and change nothing. Keenetic per-client
-# rate limiting (NDMS shaper) is a future option, noted in tickets/03.
+# throttle chain, config/db/schema-slow.sql). The hopper-family RCI does
+# expose a per-host traffic-shape, so in keenetic mode slow/full try to land
+# there: the rate comes from slow_settings.rate_kbit, the same table the nft
+# throttle chain renders from. Two honest failure modes, both loud: a
+# classic-dialect router has no such call (the lib says so and these exit
+# non-zero), and hopper builds that accept the patch but ignore it are caught
+# by the lib's read-back. Nothing here pretends a device was slowed.
 nft_slow(){ local ip
   for ip in $(mac_ips "$1"); do
     nftx add element $TABLE $SLOWSET "{ $ip }" 2>/dev/null || true
@@ -102,13 +105,22 @@ kn_block(){ keenetic_policy_set "$1" deny >/dev/null; }
 kn_unblock(){ keenetic_policy_set "$1" allow >/dev/null; }
 kn_is_blocked(){ [ "$(keenetic_policy_get "$1")" = deny ]; }
 
-kn_slow(){ cat >&2 <<'MSG'
-genkan-enforce: WARNING: the slow lane is nft-only in this build; slow is a
-no-op under GENKAN_ENFORCER=keenetic and nothing was changed. Keenetic
-per-client rate limiting (NDMS shaper) is a future option.
-MSG
-}
-kn_full(){ kn_slow "$@"; }
+# The rate comes from the same slow_settings table the nft throttle chain
+# renders from, so one `genkan slow-rate` answers for both backends. A
+# database without schema-slow.sql fails loudly: silently slow at some
+# default would be a made-up number on a parent's screen.
+kn_rate(){ local r
+  r=$(psqll "SELECT rate_kbit FROM slow_settings LIMIT 1" 2>/dev/null) || r=""
+  [[ "$r" =~ ^[0-9]+$ ]] || { echo "genkan-enforce: the slow lane needs config/db/schema-slow.sql loaded (slow_settings.rate_kbit)" >&2; exit 3; }
+  printf '%s' "$r"; }
+# The dialect gate comes first on purpose: on a classic router the honest
+# answer is "this router cannot shape", not "the schema is missing" — the
+# read-only probe fails with the dialect message before the rate lookup can
+# bury it.
+kn_slow(){ keenetic_shape_get "$1" >/dev/null; local rate; rate=$(kn_rate)
+  keenetic_shape_set "$1" "$rate" "$rate" >/dev/null; }
+kn_full(){ keenetic_shape_get "$1" >/dev/null
+  keenetic_shape_set "$1" 0 0 >/dev/null; }
 
 # --- dispatcher -------------------------------------------------------------
 usage(){ echo "usage: genkan-enforce block|unblock|is_blocked|slow|full <mac>" >&2; exit 2; }

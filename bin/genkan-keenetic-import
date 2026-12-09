@@ -40,6 +40,30 @@ DB=(docker exec -i "$PG_CONTAINER" psql -U "$DB_ROLE" -d "$DB_NAME")
 
 TSV=$(keenetic_devices) \
   || { echo "genkan-keenetic-import: cannot read device list from ${KEENETIC_URL:-KEENETIC_URL-unset}" >&2; exit 1; }
+# Shared-device registration (ticket 10). A device a parent classed 'shared'
+# in the dashboard only exists for the dinner and whole-house sweeps once the
+# router lists it as registered: the reconciler skips unregistered hosts on
+# purpose, exactly like unmanaged ones. Keep every shared device's
+# registration in the same sync. Best-effort on purpose: the import's job is
+# the database, and a router that refuses one registration must not roll
+# back three good imports — the failure is reported, and the next sync, the
+# `genkan shared` verb, or the reconciler retries it.
+shared_macs=$("${DB[@]}" -tAc "SELECT lower(mac::text) FROM devices
+                                WHERE category='shared' AND is_active AND mac IS NOT NULL" </dev/null)
+if [ -n "$shared_macs" ]; then
+  reg_ok=0; reg_bad=0
+  while IFS= read -r mac; do
+    [ -n "$mac" ] || continue
+    if keenetic_host_register "$mac" >/dev/null 2>&1; then
+      reg_ok=$((reg_ok+1))
+    else
+      reg_bad=$((reg_bad+1))
+      echo "genkan-keenetic-import: WARNING: could not register $mac on the router; it stays outside the dinner and house sweeps until it is registered" >&2
+    fi
+  done <<<"$shared_macs"
+  echo "genkan-keenetic-import: shared devices registered: $reg_ok ok, $reg_bad failed"
+fi
+
 [ -z "$TSV" ] && { echo "genkan-keenetic-import: router reports no registered devices; nothing to do"; exit 0; }
 
 # A device name is set by whoever registered the device, so treat it as

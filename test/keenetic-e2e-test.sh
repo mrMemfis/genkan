@@ -138,8 +138,11 @@ iseq "and is blocked, marked out-of-time" "true/out-of-time" \
      "$(psql "SELECT blocked::text||'/'||set_by FROM category_state WHERE child_id=$A AND category='internet';")"
 
 echo "== 3. the block lands on the router as a policy deny =="
-iseq "the router has not been told yet (enforcement is the reconcile's job)" "allow" "$(pol 02:42:ac:11:00:01)"
-out=$(reconcile); check "reconcile flipped one device" "1 flipped" "$out"
+# Ticket 10: internet() enforces through the seam at the moment the meter
+# cuts, so the deny is already on the router before any reconcile runs;
+# the reconcile's job is to confirm there is nothing left to flip.
+iseq "the meter's cut already reached the router" "deny" "$(pol 02:42:ac:11:00:01)"
+out=$(reconcile); check "the reconcile sees the block already in place" "0 flipped" "$out"
 iseq "laptop policy is now deny on the router" "deny" "$(pol 02:42:ac:11:00:01)"
 iseq "console untouched" "allow" "$(pol 02:42:ac:11:00:03)"
 
@@ -149,8 +152,8 @@ echo "== 4. task completion sets the policy back to allow =="
 out=$(G earn Ana 30); check "earn credits 30 minutes" "+30 min" "$out"
 iseq "the out-of-time block lifted, marked earned-back" "false/earned-back" \
      "$(psql "SELECT blocked::text||'/'||set_by FROM category_state WHERE child_id=$A AND category='internet';")"
-iseq "the router still says deny until the reconcile runs" "deny" "$(pol 02:42:ac:11:00:01)"
-out=$(reconcile); check "reconcile flipped one device back" "1 flipped" "$out"
+iseq "the lift already reached the router too (reopen enforces)" "allow" "$(pol 02:42:ac:11:00:01)"
+out=$(reconcile); check "the reconcile sees the lift already in place" "0 flipped" "$out"
 iseq "laptop policy is internet-on again" "allow" "$(pol 02:42:ac:11:00:01)"
 
 echo "== 5. the RCI call sequence, from the mock's own request log =="

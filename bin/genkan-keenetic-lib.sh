@@ -397,3 +397,112 @@ keenetic_backoff_note_failure(){
 keenetic_backoff_clear(){
   rm -f "$(_keenetic_state_dir)/keenetic-backoff" 2>/dev/null || true
 }
+
+# --- per-client traffic shape and host registration (ticket 10) -------------
+# The hopper-family RCI exposes, inline on every hotspot host, a
+# "traffic-shape" object ({rx, tx, mode, schedule}) and a "registered" flag.
+# Both are read here; writes go through the host-entry patch, the same shape
+# keenetic_policy_set uses. Classic NDMS has neither concept behind this API
+# (its hotspot list is registration by definition), so every function below
+# fails loudly on a classic router rather than pretending.
+#
+# A write is never trusted on its return code alone: hopper-family firmware
+# is observed (Netcraze Hopper 5.01.C.10, 2026-12) to ACCEPT a traffic-shape
+# or registered patch with HTTP 200 and silently keep the old value. Every
+# setter below re-reads and compares, and fails with a clear message when the
+# router did not actually move. That read-back is what turns "the UI said
+# slow" into an honest answer.
+
+# Current traffic shape as "rx tx" (router units, 0 0 = full speed), "absent"
+# when the router has no host with this MAC, loud failure on classic dialect.
+keenetic_shape_get(){
+  local mac="${1:?usage: keenetic_shape_get <mac>}"
+  [[ "$mac" =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]] \
+    || { echo "keenetic: not a MAC address: $mac" >&2; return 1; }
+  if [ -z "$KEENETIC_COOKIE" ] && ! keenetic_auth; then return 1; fi
+  if [ "$KEENETIC_DIALECT" != hopper ]; then
+    echo "keenetic: per-client traffic shaping is a hopper-family RCI feature; this router speaks the classic dialect" >&2
+    return 1
+  fi
+  rci_get show ip hotspot | jq -r --arg m "$mac" '
+    [ .host[] | select(.mac == $m) ][0]
+    | if . == null then "absent"
+      else ((.["traffic-shape"].rx // 0) | tostring) + " " + ((.["traffic-shape"].tx // 0) | tostring)
+      end'
+}
+
+# Every managed device's shape as "mac rx tx" lines, one router read total,
+# so a per-minute reconciler does not pay one HTTP round trip per device.
+keenetic_shapes(){
+  if [ -z "$KEENETIC_COOKIE" ] && ! keenetic_auth; then return 1; fi
+  if [ "$KEENETIC_DIALECT" != hopper ]; then
+    echo "keenetic: per-client traffic shaping is a hopper-family RCI feature; this router speaks the classic dialect" >&2
+    return 1
+  fi
+  rci_get show ip hotspot | jq -r '
+    .host[] | select(.registered == true)
+    | [ .mac, (.["traffic-shape"].rx // 0), (.["traffic-shape"].tx // 0) ] | @tsv'
+}
+
+# Set one device's traffic shape. rx/tx are gated plain numbers; the value is
+# read back and a router that accepted-but-ignored the patch fails HERE, with
+# the value it actually reports, instead of leaving a fake "slow" on screen.
+keenetic_shape_set(){
+  local mac="${1:?usage: keenetic_shape_set <mac> <rx> <tx>}" rx="${2:?usage: keenetic_shape_set <mac> <rx> <tx>}" tx="${3:?usage: keenetic_shape_set <mac> <rx> <tx>}"
+  [[ "$mac" =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]] \
+    || { echo "keenetic: not a MAC address: $mac" >&2; return 1; }
+  [[ "$rx" =~ ^[0-9]{1,7}$ && "$tx" =~ ^[0-9]{1,7}$ ]] \
+    || { echo "keenetic: traffic-shape rates must be plain numbers, got '$rx'/'$tx'" >&2; return 1; }
+  if [ -z "$KEENETIC_COOKIE" ] && ! keenetic_auth; then return 1; fi
+  if [ "$KEENETIC_DIALECT" != hopper ]; then
+    echo "keenetic: per-client traffic shaping (the slow lane) needs hopper-family firmware; this router speaks the classic dialect, so slow/full are not available" >&2
+    return 1
+  fi
+  rci_post "$(jq -nc --arg m "$mac" --argjson r "$rx" --argjson t "$tx" \
+    '{ip:{hotspot:{host:[{mac:$m,"traffic-shape":{rx:$r,tx:$t,mode:"mac"}}]}}}')" >/dev/null
+  local got; got=$(keenetic_shape_get "$mac")
+  [ "$got" = "$rx $tx" ] || {
+    echo "keenetic: the router accepted the traffic-shape patch but still reports '$got'; per-client shaping is not effective on this firmware build, so the slow lane cannot be applied to $mac" >&2
+    return 1; }
+}
+
+# Host registration state as "mac registered" lines ("true"/"false"), or
+# "absent" handling in keenetic_host_register. Hopper only: classic routers
+# list registered devices by definition.
+keenetic_registrations(){
+  if [ -z "$KEENETIC_COOKIE" ] && ! keenetic_auth; then return 1; fi
+  if [ "$KEENETIC_DIALECT" != hopper ]; then
+    echo "keenetic: host registration is managed by the router itself on classic NDMS; nothing to do" >&2
+    return 1
+  fi
+  rci_get show ip hotspot | jq -r '.host[] | [ .mac, (.registered // false) ] | @tsv'
+}
+
+# Register one device on the router. A device the router has never seen
+# cannot be registered out of thin air; that is a loud error with the remedy,
+# not a silent skip, because an unregistered device is invisible to the
+# reconcile (it is skipped on purpose, exactly like an unmanaged one).
+keenetic_host_register(){
+  local mac="${1:?usage: keenetic_host_register <mac>}"
+  [[ "$mac" =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]] \
+    || { echo "keenetic: not a MAC address: $mac" >&2; return 1; }
+  if [ -z "$KEENETIC_COOKIE" ] && ! keenetic_auth; then return 1; fi
+  if [ "$KEENETIC_DIALECT" != hopper ]; then
+    echo "keenetic: host registration is managed by the router itself on classic NDMS; nothing to do" >&2
+    return 1
+  fi
+  local now; now=$(rci_get show ip hotspot | jq -r --arg m "$mac" '
+    [ .host[] | select(.mac == $m) ][0] | if . == null then "absent" else (.registered // false | tostring) end')
+  case "$now" in
+    absent)
+      echo "keenetic: $mac is unknown to the router; a device can only be registered once the router has seen it on the network. Connect it, let it join, then try again." >&2
+      return 1;;
+    true) return 0;;
+  esac
+  rci_post "$(jq -nc --arg m "$mac" '{ip:{hotspot:{host:[{mac:$m,registered:true}]}}}')" >/dev/null
+  now=$(rci_get show ip hotspot | jq -r --arg m "$mac" '
+    [ .host[] | select(.mac == $m) ][0] | if . == null then "absent" else (.registered // false | tostring) end')
+  [ "$now" = true ] || {
+    echo "keenetic: the router accepted the registration patch but $mac still reports registered=$now; this firmware build does not allow registering a host over RCI" >&2
+    return 1; }
+}

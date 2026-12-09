@@ -115,8 +115,11 @@ iseq "Ana spent her last minute" "2" "$(used "$A")"
 iseq "and is blocked, marked out-of-time" "true/out-of-time" \
      "$(psql "SELECT blocked::text||'/'||set_by FROM category_state WHERE child_id=$A AND category='internet';")"
 iseq "Bea is not blocked" "0" "$(psql "SELECT count(*) FROM category_state WHERE child_id=$B AND category='internet' AND blocked;")"
-iseq "the router has not been told yet (enforcement is the reconcile's job)" "allow" "$(pol 02:42:ac:11:00:01)"
-out=$(reconcile); check "reconcile flipped one device" "1 flipped" "$out"
+# Ticket 10: the block lands on the router at verb time, through
+# genkan-enforce; the reconcile is the safety net that keeps it there,
+# not the only writer.
+iseq "the out-of-time block is already on the router" "deny" "$(pol 02:42:ac:11:00:01)"
+out=$(reconcile); check "reconcile finds it already right" "0 flipped" "$out"
 iseq "laptop policy is now deny on the router" "deny" "$(pol 02:42:ac:11:00:01)"
 iseq "console untouched" "allow" "$(pol 02:42:ac:11:00:03)"
 iseq "the hand-managed tablet keeps its own policy" "deny" "$(pol 02:42:ac:11:00:09)"
@@ -128,8 +131,9 @@ echo "== 4. time earned back: the policy flips to internet-on =="
 out=$(G earn Ana 30); check "earn credits 30 minutes" "+30 min" "$out"
 iseq "the out-of-time block lifted, marked earned-back" "false/earned-back" \
      "$(psql "SELECT blocked::text||'/'||set_by FROM category_state WHERE child_id=$A AND category='internet';")"
-iseq "the router still says deny until the reconcile runs" "deny" "$(pol 02:42:ac:11:00:01)"
-out=$(reconcile); check "reconcile flipped one device back" "1 flipped" "$out"
+# reopen() lifts the out-of-time row; the router follows at verb time too.
+iseq "the router already says allow again" "allow" "$(pol 02:42:ac:11:00:01)"
+out=$(reconcile); check "reconcile finds it already right" "0 flipped" "$out"
 iseq "laptop policy is internet-on again" "allow" "$(pol 02:42:ac:11:00:01)"
 iseq "the tablet still keeps its own policy" "deny" "$(pol 02:42:ac:11:00:09)"
 
