@@ -44,13 +44,18 @@ TSV=$(keenetic_devices) \
 
 # A device name is set by whoever registered the device, so treat it as
 # untrusted text: drop CR/LF (they would break the TSV line shape) and a tab
-# becomes a space, and only pass through rows whose MAC and IP are actually a
-# MAC and an IPv4 address. One malformed row is skipped, not fatal: it must
-# not take the whole household's import down with it.
+# becomes a space. Rows need a real MAC; the IP may be empty (a registered
+# device that is offline right now has none — hopper-family firmware reports
+# 0.0.0.0 there, which the library already blanks) and lands as NULL: the
+# devices.reserved_ip UNIQUE constraint tolerates any number of NULLs but
+# would reject a second 0.0.0.0. A row with a PRESENT but malformed IP is
+# skipped, not fatal: it must not take the whole household's import down.
 TSV=$(printf '%s\n' "$TSV" | awk -F'\t' 'BEGIN{OFS="\t"}
   { name=$1; gsub(/[\r\n]/, "", name); gsub(/\t/, " ", name)
     mac=tolower($2); ip=$3
-    if (mac ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/ && ip ~ /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/)
+    if (ip == "") ip="\\N"
+    else if (ip !~ /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/) next
+    if (mac ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/)
       print name, mac, ip }')
 
 # ON_ERROR_STOP plus the explicit exit check: a write that failed must fail
@@ -65,13 +70,15 @@ DELETE FROM _keenetic WHERE mac IN (SELECT mac::text FROM forgotten_devices);
 WITH ups AS (
   -- MAC is the devices table UNIQUE key, so ON CONFLICT (mac) is the whole
   -- sync: INSERT covers the new device, DO UPDATE covers the renamed one or
-  -- the one that moved address. child_id is deliberately NOT in the UPDATE
-  -- list: a re-sync refreshes what the device IS, never who owns it.
+  -- the one that moved address. An offline device's NULL ip must not erase
+  -- the address the last online sync learned. child_id is deliberately NOT
+  -- in the UPDATE list: a re-sync refreshes what the device IS, never who
+  -- owns it.
   INSERT INTO devices (label, mac, reserved_ip, last_seen)
   SELECT NULLIF(label, ''), mac::macaddr, ip, now() FROM _keenetic
   ON CONFLICT (mac) DO UPDATE SET
     label       = EXCLUDED.label,
-    reserved_ip = EXCLUDED.reserved_ip,
+    reserved_ip = COALESCE(EXCLUDED.reserved_ip, devices.reserved_ip),
     last_seen   = now()
   -- xmax = 0 distinguishes the INSERT branch from the UPDATE branch in an
   -- ON CONFLICT RETURNING; it is the documented way to count added vs

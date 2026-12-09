@@ -73,6 +73,16 @@ The login is challenge-response (NDMS issues a realm and a challenge, the
 client answers a hash), handled entirely inside
 `bin/genkan-keenetic-lib.sh`. You never compute it by hand.
 
+Two NDMS dialects are supported and auto-detected (`KEENETIC_DIALECT` forces
+one): classic Keenetic Giga/Kn-series, and hopper-family firmware (Netcraze
+Hopper and similar NDMS forks), which differ in the login handshake
+(GET vs POST for the challenge, authorized session cookie vs ndm_auth) and
+in query shape (GET /rci/<path> vs POSTed JSON arrays). Commands are the
+same JSON-object POST on both; device access reads and writes, import and
+traffic counters work on either. Note that hopper-family routers report
+offline registered devices with no IP at all; such devices import with a
+NULL reserved_ip and sync their address when they next come online.
+
 ## Step 2: import the router's devices
 
 The router is the household's own register of which devices exist: every
