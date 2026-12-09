@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
-# genkan:summary=Project category_state internet blocks onto Keenetic router policies through genkan-enforce; the keenetic-mode stand-in for the gateway's firewall reconcile.
+# genkan:summary=Project the database's desired access state onto Keenetic router policies through genkan-enforce; the keenetic-mode stand-in for the gateway's firewall reconcile.
 #
 # In nft mode Postgres holds desired state and the gateway container
 # reconciles the kids_block set from it every fifteen seconds
 # (gateway/entrypoint.sh). In keenetic mode there is no gateway container:
 # the enforcement point is the router, and this script is the reconcile.
-# It reads the same desired state (an internet block on a personal device,
-# whoever set it: the meter at zero minutes, a parent, a schedule) and
-# flips the router's per-device internet policy through the ticket-03
-# dispatcher, bin/genkan-enforce, which is the ONLY thing here that talks
-# to the router.
+# It reads the same desired state — every rule of the blocked_device_ips
+# view, not only the meter's out-of-time blocks — and flips the router's
+# per-device internet policy through the ticket-03 dispatcher,
+# bin/genkan-enforce, which is the ONLY thing here that talks to the router.
 #
 #   * Only devices genkan knows are managed: a MAC must be in the devices
 #     table (put there by genkan-keenetic-import) AND registered on the
@@ -19,10 +18,23 @@
 #     lifted in the database (a quiz passed, minutes granted) becomes
 #     allow on the router on the next run, and a hand-flipped router
 #     policy is pulled back to what the database says.
-#   * Scope is category_state on personal devices, matching the ticket.
-#     Shared-device cuts (device_state), the dinner pause and the
-#     whole-house cut are NOT projected to the router yet; in a keenetic
-#     household those controls still only record state.
+#   * Scope is everything blocked_device_ips encodes (config/db/
+#     schema-shared.sql section 5), keyed by MAC because that is the
+#     router's key (ticket 10): a personal device whose owner's internet
+#     is blocked (a parent, the meter, a bedtime, the portal), a shared
+#     device cut in device_state, the dinner pause and the whole-house cut
+#     while their clocks run. The sweeps read the clock, not rows, so a
+#     pause that lifts itself stops being projected with no other write.
+#   * A device a parent classed 'shared' in the dashboard is kept
+#     registered on the router (hopper branch): an unregistered host is
+#     skipped on purpose, exactly like an unmanaged one, so registration
+#     is the door through which a shared device joins the swept set.
+#   * The slow lane projects to the hopper per-host traffic-shape when the
+#     router honours the patch. A build that accepts the patch and ignores
+#     it is caught by the lib's read-back, warned about once, and shape
+#     projection steps aside (flag file; delete it after a firmware
+#     upgrade to re-probe). The database stays the source of truth either
+#     way.
 #   * Nothing here writes category_state, device_state or block_events;
 #     the transitions and their audit trail belong to the callers
 #     (bin/genkan, the portal, the meter), exactly as in nft mode.
@@ -30,9 +42,11 @@
 # Configuration is environment, like the rest of the keenetic tooling:
 #   KEENETIC_URL / KEENETIC_USER / KEENETIC_PASSWORD   the router
 #   PG_CONTAINER / GENKAN_DB / GENKAN_DB_ROLE          the database
-# Runs as kids_agent: it needs SELECT on devices and category_state and
-# nothing more. Exits non-zero if any flip failed, so a timer running it
-# goes red instead of quietly leaving the router out of date.
+# Runs as kids_agent: it needs SELECT on devices, category_state,
+# device_sweeps, device_state, dinner_state, house_state and slow_settings,
+# nothing more. Exits non-zero if any flip or registration failed, so a
+# timer running it goes red instead of quietly leaving the router out of
+# date.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$HERE/genkan-keenetic-lib.sh"
@@ -47,17 +61,33 @@ DB_NAME="${GENKAN_DB:-kids_network}"
 DB_ROLE="${GENKAN_DB_ROLE:-kids_agent}"
 psqll(){ docker exec -i "$PG_CONTAINER" psql -U "$DB_ROLE" -d "$DB_NAME" -tAc "$1" </dev/null; }
 
-# Desired: personal devices whose owner's internet is blocked, whoever set
-# the block. Mirrors rule 1 of the blocked_device_ips view the gateway
-# reconciles from, keyed by MAC because that is the router's key.
-desired=$(psqll "SELECT lower(d.mac::text) FROM devices d
-                   JOIN category_state cs ON cs.child_id = d.child_id
-                  WHERE cs.category = 'internet' AND cs.blocked
-                    AND d.category = 'personal' AND d.is_active
-                    AND d.mac IS NOT NULL")
-# Managed: every device genkan has imported. Anything on the router that is
-# not in this list is not genkan's to touch.
+# Desired: every managed MAC the database says should be denied, whoever set
+# it and whichever control set it. This is the MAC-keyed mirror of the
+# blocked_device_ips view, all four rules. Personal devices join via their
+# owner's category_state; shared devices via device_state; the sweeps via
+# the dinner/house clocks (device_sweeps.in_dinner / in_house_off encode
+# both the class defaults and the parent's tick, and force iot, appliance
+# and infra out, exactly like the nft view).
+desired=$(psqll "SELECT DISTINCT lower(d.mac::text) FROM devices d
+   WHERE d.is_active AND d.mac IS NOT NULL AND (
+     (d.category='personal' AND EXISTS (
+        SELECT 1 FROM category_state cs WHERE cs.child_id=d.child_id
+          AND cs.category='internet' AND cs.blocked))
+     OR (d.category='shared' AND EXISTS (
+        SELECT 1 FROM device_state s WHERE s.device_id=d.id
+          AND s.category='internet' AND s.blocked))
+     OR (EXISTS (SELECT 1 FROM device_sweeps v WHERE v.device_id=d.id AND v.in_dinner)
+         AND EXISTS (SELECT 1 FROM dinner_state ds
+                      WHERE ds.off_until IS NOT NULL AND ds.off_until > now()))
+     OR (EXISTS (SELECT 1 FROM device_sweeps v WHERE v.device_id=d.id AND v.in_house_off)
+         AND EXISTS (SELECT 1 FROM house_state h
+                      WHERE h.off_until IS NOT NULL AND h.off_until > now())))")
+
+# Managed: every device genkan has imported, with its class (the
+# registration pass needs to know which ones are shared). Anything on the
+# router that is not in this list is not genkan's to touch.
 managed=$(psqll "SELECT lower(mac::text) FROM devices WHERE mac IS NOT NULL")
+classes=$(psqll "SELECT lower(mac::text)||' '||category FROM devices WHERE mac IS NOT NULL")
 
 # Fail open with backoff (ticket 06). While the router is unreachable the
 # database stays the source of truth and NOTHING is flipped, so no device can
@@ -82,21 +112,91 @@ fi
 keenetic_backoff_clear
 keenetic_note_up
 
-flipped=0; kept=0; skipped=0; failed=0
+# Hopper host registration, one read: managed shared devices must be
+# registered or the policy set cannot reach them. Classic routers list
+# registered devices by definition, so there is nothing to read there.
+regs=""
+if [ "${KEENETIC_DIALECT:-}" = hopper ]; then
+  regs=$(keenetic_registrations 2>/dev/null) || regs=""
+fi
+
+# The slow lane, projected. Desired shapes come from category_state
+# (speed='slow' on a child's internet) and the rate from slow_settings, the
+# same table the nft throttle chain renders from; current shapes in one
+# router read. Skipped entirely on a classic router (no per-client shaping
+# there), when the slow-lane schema is not loaded, and once a router has
+# proven it accepts traffic-shape patches and ignores them (read-back): the
+# flag keeps a known-futile write from failing this timer every minute.
+rate=""; router_shapes=""; shapes_on=0
+SHAPE_FLAG="$(_keenetic_state_dir)/keenetic-shape-unsupported"
+if [ ! -e "$SHAPE_FLAG" ]; then
+  if rate=$(psqll "SELECT rate_kbit FROM slow_settings LIMIT 1" 2>/dev/null) \
+     && [[ "$rate" =~ ^[0-9]+$ ]] \
+     && router_shapes=$(keenetic_shapes 2>/dev/null); then
+    shapes_on=1
+  fi
+fi
+shapedesired=""
+if [ "$shapes_on" = 1 ]; then
+  shapedesired=$(psqll "SELECT lower(d.mac::text) FROM devices d
+    WHERE d.is_active AND d.mac IS NOT NULL AND d.category='personal'
+      AND EXISTS (SELECT 1 FROM category_state cs WHERE cs.child_id=d.child_id
+        AND cs.category='internet' AND NOT cs.blocked AND cs.speed='slow')")
+fi
+
+flipped=0; kept=0; skipped=0; failed=0; registered=0; shaped=0
 while IFS=$'\t' read -r name mac ip policy; do
   [ -n "$mac" ] || continue
   mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f')
   if ! grep -qxF "$mac" <<<"$managed"; then skipped=$((skipped+1)); continue; fi
+
+  # Registration first: an unregistered host cannot hold a policy, and a
+  # shared device the router does not list is invisible to every sweep.
+  if [ -n "$regs" ] \
+     && [ "$(awk -v m="$mac" '$1==m{print $2}' <<<"$classes")" = shared ]; then
+    if [ "$(awk -F'\t' -v m="$mac" '$1==m{print $2}' <<<"$regs")" = false ]; then
+      if keenetic_host_register "$mac" >/dev/null 2>&1; then
+        registered=$((registered+1))
+      else
+        failed=$((failed+1))
+        echo "genkan-keenetic-reconcile: WARNING: registering $mac ($name) failed; it stays outside every sweep until it is registered" >&2
+      fi
+    fi
+  fi
+
   if grep -qxF "$mac" <<<"$desired"; then want=deny; else want=allow; fi
-  if [ "$policy" = "$want" ]; then kept=$((kept+1)); continue; fi
-  if [ "$want" = deny ]; then verb=block; else verb=unblock; fi
-  if "$HERE/genkan-enforce" "$verb" "$mac" >/dev/null; then
-    flipped=$((flipped+1))
+  if [ "$policy" != "$want" ]; then
+    if [ "$want" = deny ]; then verb=block; else verb=unblock; fi
+    if "$HERE/genkan-enforce" "$verb" "$mac" >/dev/null; then
+      flipped=$((flipped+1))
+    else
+      failed=$((failed+1))
+      echo "genkan-keenetic-reconcile: WARNING: $verb $mac ($name) failed; the router does not match the database" >&2
+    fi
   else
-    failed=$((failed+1))
-    echo "genkan-keenetic-reconcile: WARNING: $verb $mac ($name) failed; the router does not match the database" >&2
+    kept=$((kept+1))
+  fi
+
+  # Shape projection, best-effort on purpose: a failure here means the
+  # firmware ignores shaping, which the flag file remembers; the run itself
+  # is not failed by it, the way it is not failed by the skipped count.
+  if [ "$shapes_on" = 1 ]; then
+    wantshape="0 0"
+    grep -qxF "$mac" <<<"$shapedesired" && wantshape="$rate $rate"
+    curshape=$(awk -F'\t' -v m="$mac" '$1==m{print $2" "$3}' <<<"$router_shapes")
+    [ -n "$curshape" ] || curshape="0 0"
+    if [ "$curshape" != "$wantshape" ]; then
+      if [ "$wantshape" = "0 0" ]; then sverb=full; else sverb=slow; fi
+      if msg=$("$HERE/genkan-enforce" "$sverb" "$mac" 2>&1 >/dev/null); then
+        shaped=$((shaped+1))
+      else
+        echo "genkan-keenetic-reconcile: WARNING: $sverb $mac ($name): ${msg:-the router did not confirm the shape}. This build appears not to honour traffic-shape; the slow lane stays database-only here. Remove $SHAPE_FLAG to re-probe after a firmware upgrade." >&2
+        : > "$SHAPE_FLAG" 2>/dev/null || true
+        shapes_on=0
+      fi
+    fi
   fi
 done <<<"$router"
 
-echo "genkan-keenetic-reconcile: $flipped flipped, $kept already right, $skipped not imported (left alone), $failed failed"
+echo "genkan-keenetic-reconcile: $flipped flipped, $kept already right, $skipped not imported (left alone), $registered registered, $shaped shaped, $failed failed"
 [ "$failed" = 0 ]

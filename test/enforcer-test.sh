@@ -63,12 +63,19 @@ run keenetic is_blocked "$MAC_LAPTOP" 2>/dev/null && bad "is_blocked still true 
 # is_blocked against the mock canned state without touching it: phone is deny.
 run keenetic is_blocked "$MAC_PHONE" && ok "is_blocked reads canned deny on phone" || bad "is_blocked missed phone deny"
 
-# Slow lane in keenetic mode: a logged no-op that must not change policy.
+# Slow lane in keenetic mode: the mock speaks the classic dialect, which has
+# no per-client traffic-shape call, so slow must FAIL LOUDLY (non-zero, a
+# clear message) and change nothing. A quiet no-op here is the bug ticket 10
+# is written against: the parent believes in a slow lane the router never
+# applied.
 out=$(run keenetic slow "$MAC_LAPTOP" 2>&1); rc=$?
-check "slow warns it is nft-only" "nft-only" "$out"
-[ $rc = 0 ] && ok "slow no-op exits 0" || bad "slow rc=$rc"
+check "slow says it cannot shape on this router" "classic dialect" "$out"
+[ $rc != 0 ] && ok "slow exits non-zero (rc=$rc)" || bad "slow rc=0"
 pol=$("$R/bin/genkan-keenetic" get-policy "$MAC_LAPTOP")
 check "slow changed nothing" "allow" "$pol"
+out=$(run keenetic full "$MAC_LAPTOP" 2>&1); rc=$?
+check "full says it cannot shape on this router" "classic dialect" "$out"
+[ $rc != 0 ] && ok "full exits non-zero (rc=$rc)" || bad "full rc=0"
 
 echo "== nft mode: the same verbs drive the gateway nft calls =="
 # Stand-ins the suite controls. The fake docker answers BOTH exec shapes the
